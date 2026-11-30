@@ -612,7 +612,7 @@ fn may_report(cloud_api_url: Option<&str>, is_http: bool) -> bool {
     cloud_api_url.is_some() || !is_http
 }
 
-fn usage_reporter(
+pub(crate) fn usage_reporter(
     auth: &crate::auth::RequireAuth,
     state: &AppState,
     model_name: &str,
@@ -753,6 +753,11 @@ pub(crate) fn build_usage_body(
 const EXTERNAL_USAGE_ID_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
 
+/// The `inference-id` cloud-api stores for a usage report with this `id`.
+pub(crate) fn inference_id_for(id: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, id.as_bytes())
+}
+
 pub(crate) fn prepare_direct_usage(
     response_data: &serde_json::Value,
     id: &str,
@@ -776,10 +781,7 @@ pub(crate) fn prepare_direct_usage(
             error_type: "upstream_usage_missing".into(),
         });
     };
-    Ok(Some((
-        uuid::Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, id.as_bytes()),
-        usage_body,
-    )))
+    Ok(Some((inference_id_for(id), usage_body)))
 }
 
 pub(crate) fn add_direct_inference_id(response: &mut Response, inference_id: Option<uuid::Uuid>) {
@@ -816,7 +818,7 @@ pub(crate) fn direct_stream_billing_id(
         return Ok(None);
     }
     let billing_id = format!("stream-{}", uuid::Uuid::new_v4().simple());
-    let inference_id = uuid::Uuid::new_v5(&EXTERNAL_USAGE_ID_NAMESPACE, billing_id.as_bytes());
+    let inference_id = inference_id_for(&billing_id);
     Ok(Some((billing_id, inference_id)))
 }
 

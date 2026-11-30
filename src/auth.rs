@@ -210,11 +210,11 @@ fn classify_reqwest_error(e: &reqwest::Error) -> &'static str {
 async fn check_cloud_api_key(
     http_client: &reqwest::Client,
     config: &Config,
-    cloud_api_url: &str,
+    key_check_url: &str,
     token: &str,
     request_id: Option<&str>,
 ) -> Result<AuthSubject, AppError> {
-    let url = format!("{cloud_api_url}/v1/check_api_key");
+    let url = format!("{key_check_url}/v1/check_api_key");
     let max_attempts = config.cloud_api_auth_max_attempts.max(1);
     let per_attempt_timeout = std::time::Duration::from_secs(config.cloud_api_auth_timeout_secs);
     let initial_backoff_ms = config.cloud_api_auth_initial_backoff_ms;
@@ -413,7 +413,7 @@ impl RequireAuth {
 
                 // Fallback: validate sk- tokens against cloud API
                 if token.starts_with("sk-") {
-                    if let Some(cloud_api_url) = &state.config.cloud_api_url {
+                    if let Some(key_check_url) = &state.config.key_check_url {
                         // Cloud API checks credit and revocation for each
                         // request; concurrent checks for one key coalesce.
                         let subject = state
@@ -422,7 +422,7 @@ impl RequireAuth {
                                 check_cloud_api_key(
                                     &state.http_client,
                                     &state.config,
-                                    cloud_api_url,
+                                    key_check_url,
                                     token,
                                     request_id.as_deref(),
                                 )

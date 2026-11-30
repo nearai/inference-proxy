@@ -127,6 +127,7 @@ fn build_gateway_with_state(mock_url: &str, options: GatewayOptions) -> (axum::R
         rate_limit_burst_size: 200,
         rate_limit_trust_proxy_headers: true,
         cloud_api_url: options.cloud_api_url.clone(),
+        key_check_url: options.cloud_api_url.clone(),
         cloud_api_auth_max_attempts: 1,
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,

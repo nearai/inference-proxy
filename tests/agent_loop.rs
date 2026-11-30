@@ -80,6 +80,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
         rate_limit_burst_size: 2000,
         rate_limit_trust_proxy_headers: true,
         cloud_api_url: cloud_api_url.map(String::from),
+        key_check_url: cloud_api_url.map(String::from),
         cloud_api_auth_max_attempts: 1,
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,

@@ -710,6 +710,10 @@ pub struct Config {
 
     // Cloud API for sk- key validation
     pub cloud_api_url: Option<String>,
+    /// Base URL of the service that answers `POST /v1/check_api_key`:
+    /// `VLLM_PROXY_KEY_CHECK_URL` if set, else `cloud_api_url`. Only the
+    /// sk- key check uses it.
+    pub key_check_url: Option<String>,
     /// Maximum attempts (initial + retries) for `POST /v1/check_api_key`.
     /// 1 disables retry. Retries are issued only on transport errors and 5xx.
     pub cloud_api_auth_max_attempts: usize,
@@ -1315,6 +1319,11 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_string());
+        let key_check_url = env::var("VLLM_PROXY_KEY_CHECK_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .or_else(|| cloud_api_url.clone());
         // cloud-api's internal catalog answers 401 without the service token,
         // so a lane told to read it has to hold one: fail at startup instead
         // of serving a models document that can never be read.
@@ -1519,6 +1528,7 @@ impl Config {
             rerank_url,
             score_url,
             cloud_api_url,
+            key_check_url,
             cloud_api_auth_max_attempts: env_int("CLOUD_API_AUTH_MAX_ATTEMPTS", 3),
             cloud_api_auth_initial_backoff_ms: env_int("CLOUD_API_AUTH_INITIAL_BACKOFF_MS", 100)
                 as u64,

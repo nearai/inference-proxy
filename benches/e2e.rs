@@ -74,6 +74,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         rate_limit_burst_size: 20000,
         rate_limit_trust_proxy_headers: false,
         cloud_api_url: None,
+        key_check_url: None,
         cloud_api_auth_max_attempts: 1,
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,

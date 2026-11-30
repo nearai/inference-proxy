@@ -160,6 +160,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         web_context_search_url: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
     };
 
     let signing_pair = test_signing_pair();

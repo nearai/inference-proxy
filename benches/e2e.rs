@@ -154,6 +154,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
         vllm_data_parallel_size: None,
         backend_conversation_affinity: false,
         backend_affinity_max_imbalance: 8,

@@ -40,10 +40,13 @@ merged into that before dispatch (`merge_system_messages`,
 [System messages a model takes only first](#system-messages-a-model-takes-only-first)).
 It runs after the two repairs above. A process without a list never does it.
 
-1. `Authorization: Bearer sk-…` → `POST {CLOUD_API_URL}/v1/check_api_key`
-   (retries on transport/5xx; 401/402/429 pass through). A 200 carrying the
-   key's full identity (organization, workspace, key id) is used for that
-   request. Later requests recheck credit and revocation state. Concurrent
+1. `Authorization: Bearer sk-…` → `POST {key-check base URL}/v1/check_api_key`
+   (retries on transport/5xx; 401/402/429 pass through). The base URL is
+   `VLLM_PROXY_KEY_CHECK_URL` if set, else `CLOUD_API_URL`; with neither set
+   `sk-` keys are not accepted. A 200 carrying the key's full identity
+   (organization, workspace, key id) is reused for the same key for 5 minutes:
+   a revoked or out-of-credit key may keep working for up to 5 minutes.
+   Refusals (401/402/403/429, and failed checks) are never cached. Concurrent
    requests for one key can share a check already in flight; once a check is
    not a 200, nobody waits and each request makes its own. With
    `VLLM_PROXY_ALLOWED_ORG_IDS` set, a valid key from any other organization
@@ -105,7 +108,8 @@ to the current in-CVM behavior.
 | `MODEL_NAME` | `z-ai/glm-5.3-flash` | Must match cloud-api's model name exactly (usage rows are keyed on it). |
 | `VLLM_PROXY_MODEL_LIST_FILE` | unset | Path of a JSON file listing several models for this one process to serve, in place of `MODEL_NAME` and the backend lists (see [Several models in one gateway](#several-models-in-one-gateway)). Unset = one model from the variables in this table. |
 | `TOKEN` | a random secret | Trusted config token for *this* gateway (operators/tests). Customers use `sk-` keys. |
-| `CLOUD_API_URL` / `CLOUD_API_USAGE_TOKEN` | prod values | Key validation and usage reporting. |
+| `CLOUD_API_URL` / `CLOUD_API_USAGE_TOKEN` | prod values | Usage reporting and, unless `VLLM_PROXY_KEY_CHECK_URL` is set, key validation. |
+| `VLLM_PROXY_KEY_CHECK_URL` | unset (uses `CLOUD_API_URL`) | Base URL for the `sk-` key check only; usage reports and the models document keep using `CLOUD_API_URL`. Valid without `CLOUD_API_URL`. An accepted key is reused for 5 minutes. |
 | `VLLM_BACKEND_URLS` | the `-b<handle>` URLs | Fleet membership (see above). |
 | `VLLM_BACKEND_TOKEN` | a token from the CVM proxies' `TOKEN` list | Outbound bearer for backend requests only (dedicated HTTP client; never sent to cloud-api). Mint one for the gateway so it can be revoked on its own. |
 | `VLLM_BACKEND_PRIORITY` | `-1` | Sent as `X-NearAI-Priority` on every backend request; the CVM proxies put it in the engine's `priority` (see below). |

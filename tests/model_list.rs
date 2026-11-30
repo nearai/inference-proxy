@@ -978,12 +978,12 @@ async fn a_models_backend_token_and_priority_reach_only_its_own_backends() {
     // cloud-api sees the customer key on the key check and the usage token on
     // the reports; no backend token on anything.
     let to_cloud = cloud.received_requests().await.unwrap();
-    // Each direct request revalidates the key so revocation is observed.
+    // One key serves all six requests: the first 200 is reused.
     let key_checks = to_cloud
         .iter()
         .filter(|request| request.url.path() == "/v1/check_api_key")
         .count();
-    assert_eq!(key_checks, 6);
+    assert_eq!(key_checks, 1);
     assert!(to_cloud.len() >= 6, "{}", to_cloud.len());
     for request in &to_cloud {
         let expected = match request.url.path() {

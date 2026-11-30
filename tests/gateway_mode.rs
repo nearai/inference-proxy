@@ -21,6 +21,8 @@ struct GatewayOptions {
     backend_priority: Option<i64>,
     /// Mock cloud-api base URL, for `sk-` key requests.
     cloud_api_url: Option<String>,
+    /// Key-check base URL; `cloud_api_url` when unset.
+    key_check_url: Option<String>,
     backend_health_path: Option<String>,
     non_tee_deployment: bool,
     map_queue_full_to_429: bool,
@@ -127,7 +129,10 @@ fn build_gateway_with_state(mock_url: &str, options: GatewayOptions) -> (axum::R
         rate_limit_burst_size: 200,
         rate_limit_trust_proxy_headers: true,
         cloud_api_url: options.cloud_api_url.clone(),
-        key_check_url: options.cloud_api_url.clone(),
+        key_check_url: options
+            .key_check_url
+            .clone()
+            .or_else(|| options.cloud_api_url.clone()),
         cloud_api_auth_max_attempts: 1,
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,
@@ -726,6 +731,77 @@ async fn mount_key_check(mock: &MockServer, key: &str, org: Option<&str>) {
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(mock)
         .await;
+}
+
+#[tokio::test]
+async fn the_key_check_goes_to_its_own_base_url_and_usage_to_cloud_api() {
+    let engine = MockServer::start().await;
+    let cloud_api = MockServer::start().await;
+    let key_check = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_json()))
+        .expect(1)
+        .mount(&engine)
+        .await;
+    mount_key_check(&key_check, "sk-live-partner", Some("org-partner")).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&cloud_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/internal/usage"))
+        .and(header("authorization", "Bearer usage-secret"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&cloud_api)
+        .await;
+    let app = build_gateway(
+        &engine.uri(),
+        GatewayOptions {
+            cloud_api_url: Some(cloud_api.uri()),
+            key_check_url: Some(key_check.uri()),
+            cloud_api_usage_token: Some("usage-secret".to_string()),
+            ..Default::default()
+        },
+    );
+    let response = app
+        .oneshot(chat_request_with("sk-live-partner", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    json_body(response).await;
+    let report = usage_report(&cloud_api).await;
+    assert_eq!(report["organization_id"], "org-partner");
+    key_check.verify().await;
+    cloud_api.verify().await;
+    let checks = key_check.received_requests().await.unwrap();
+    assert_eq!(checks.len(), 1);
+}
+
+#[tokio::test]
+async fn the_key_check_runs_with_only_a_key_check_url() {
+    let engine = MockServer::start().await;
+    let key_check = MockServer::start().await;
+    mount_key_check(&key_check, "sk-live-partner", Some("org-partner")).await;
+    let app = build_gateway(
+        &engine.uri(),
+        GatewayOptions {
+            key_check_url: Some(key_check.uri()),
+            ..Default::default()
+        },
+    );
+    let response = app
+        .oneshot(chat_request_with("sk-live-partner", None))
+        .await
+        .unwrap();
+    // The key was checked and accepted. Without a usage report destination
+    // this harness then refuses billable work (503), as it does today; the
+    // refusal is not a key refusal.
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(key_check.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

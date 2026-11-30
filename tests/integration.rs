@@ -1043,16 +1043,16 @@ async fn test_completions_replica_hint_routes_to_hinted_backend() {
     assert_eq!(requests_seen(&backend_a).await, 0);
 }
 
-/// A later request rechecks key authorization and credit state.
+/// A 200 is reused for later requests within the acceptance window.
 #[tokio::test]
-async fn test_cloud_api_key_check_is_repeated_across_requests() {
+async fn test_cloud_api_key_200_is_reused_across_requests() {
     let backend = MockServer::start().await;
     let cloud_api = MockServer::start().await;
     mount_completions_ok(&backend, 2).await;
     Mock::given(method("POST"))
         .and(path("/v1/check_api_key"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"valid": true, "organization_id": "org-1", "workspace_id": "ws-1", "api_key_id": "key-1"})))
-        .expect(2)
+        .expect(1)
         .mount(&cloud_api)
         .await;
     let (app, _pool) =
@@ -1078,9 +1078,9 @@ async fn test_cloud_api_key_check_is_repeated_across_requests() {
 }
 
 /// A key cloud-api did not accept is checked on every request until a 200;
-/// even after a successful check.
+/// the 200 is then reused.
 #[tokio::test]
-async fn test_cloud_api_key_is_checked_on_every_request_until_accepted() {
+async fn test_cloud_api_key_is_checked_on_every_request_until_accepted_then_reused() {
     let backend = MockServer::start().await;
     let cloud_api = MockServer::start().await;
     mount_completions_ok(&backend, 2).await;
@@ -1097,7 +1097,7 @@ async fn test_cloud_api_key_is_checked_on_every_request_until_accepted() {
         .and(path("/v1/check_api_key"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"valid": true, "organization_id": "org-1", "workspace_id": "ws-1", "api_key_id": "key-1"})))
         .with_priority(2)
-        .expect(2)
+        .expect(1)
         .mount(&cloud_api)
         .await;
     let (app, _pool) =
@@ -1129,7 +1129,8 @@ async fn test_cloud_api_key_is_checked_on_every_request_until_accepted() {
 }
 
 /// A cloud-api 5xx (this app makes one attempt) is not kept either: the next
-/// request is checked again and gets in on cloud-api's 200.
+/// request is checked again and gets in on cloud-api's 200, which the
+/// request after it reuses.
 #[tokio::test]
 async fn test_cloud_api_key_5xx_is_not_kept() {
     let backend = MockServer::start().await;
@@ -1147,7 +1148,7 @@ async fn test_cloud_api_key_5xx_is_not_kept() {
         .and(path("/v1/check_api_key"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"valid": true, "organization_id": "org-1", "workspace_id": "ws-1", "api_key_id": "key-1"})))
         .with_priority(2)
-        .expect(2)
+        .expect(1)
         .mount(&cloud_api)
         .await;
     let (app, _pool) =

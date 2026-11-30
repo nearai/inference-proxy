@@ -1,5 +1,6 @@
-//! Coalesces concurrent checks for the same `sk-` key. Each later request
-//! revalidates credit and revocation state with cloud-api.
+//! Coalesces concurrent checks for the same `sk-` key and remembers a 200
+//! for a short window. A revoked or out-of-credit key may keep working until
+//! the window ends; refusals are never remembered.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,9 +13,8 @@ use tokio::time::Instant;
 use crate::auth::AuthSubject;
 use crate::error::AppError;
 
-/// No positive acceptance cache: cloud-api checks credit and revocation on
-/// each request. Requests already waiting for the same check still share it.
-const ACCEPTED_FOR: Duration = Duration::ZERO;
+/// How long a 200 is reused before the key is checked again.
+const ACCEPTED_FOR: Duration = Duration::from_secs(300);
 
 /// Retain a key slot long enough to coalesce checks during an active burst.
 const SLOT_IDLE_FOR: Duration = Duration::from_secs(60);
@@ -23,8 +23,8 @@ const SLOT_IDLE_FOR: Duration = Duration::from_secs(60);
 /// ones, which then cost one more check.
 const CAPACITY: u64 = 10_000;
 
-/// Remembers the outcome of checks long enough to share an in-flight 200.
-/// Later requests ask cloud-api again. A refusal or incomplete identity is
+/// Remembers a 200 for `ACCEPTED_FOR`; later requests in that window reuse
+/// it. After it, or after a refusal, the key is checked again. A refusal or incomplete identity is
 /// never kept. Keyed by the SHA-256 of the key, never the key itself.
 ///
 /// Requests for a key that needs checking wait for the check in flight
@@ -276,14 +276,14 @@ mod tests {
     }
 
     #[test]
-    fn default_revalidates_each_sequential_request() {
-        assert_eq!(ACCEPTED_FOR, Duration::ZERO);
+    fn default_keeps_an_accepted_key_for_five_minutes() {
+        assert_eq!(ACCEPTED_FOR, Duration::from_secs(300));
         assert_eq!(ApiKeyCache::new().accepted_for, ACCEPTED_FOR);
     }
 
     #[tokio::test]
     async fn a_later_request_observes_revocation_without_a_cache_window() {
-        let cache = ApiKeyCache::new();
+        let cache = ApiKeyCache::accepting_for(Duration::ZERO);
         let calls = AtomicUsize::new(0);
         assert_eq!(
             org(ask(&cache, &calls, Duration::ZERO, Answer::Accepted("org-a")).await).as_deref(),
@@ -294,6 +294,62 @@ mod tests {
             Err(AppError::Unauthorized)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A 200 serves repeat requests for five minutes, then the key is
+    /// checked again.
+    #[tokio::test(start_paused = true)]
+    async fn reuses_a_200_for_five_minutes_then_rechecks() {
+        let cache = ApiKeyCache::new();
+        let calls = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let got = ask(&cache, &calls, Duration::ZERO, Answer::Accepted("org-a")).await;
+            assert_eq!(org(got).as_deref(), Some("org-a"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(299)).await;
+        ask(&cache, &calls, Duration::ZERO, Answer::Unauthorized)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let got = ask(&cache, &calls, Duration::ZERO, Answer::Unauthorized).await;
+        assert!(matches!(got, Err(AppError::Unauthorized)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Refusals are never reused, whatever the window.
+    #[tokio::test(start_paused = true)]
+    async fn never_reuses_a_401_or_402() {
+        let cache = ApiKeyCache::new();
+        let calls = AtomicUsize::new(0);
+        for answer in [Answer::Unauthorized, Answer::InsufficientCredits] {
+            for _ in 0..3 {
+                assert!(ask(&cache, &calls, Duration::ZERO, answer).await.is_err());
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
+    /// A 200 missing part of the identity is not reused under the default
+    /// window.
+    #[tokio::test(start_paused = true)]
+    async fn default_window_does_not_reuse_an_incomplete_200() {
+        let cache = ApiKeyCache::new();
+        let calls = AtomicUsize::new(0);
+        for _ in 0..3 {
+            let got = ask(
+                &cache,
+                &calls,
+                Duration::ZERO,
+                Answer::AcceptedWithoutIdentity,
+            )
+            .await;
+            assert_eq!(org(got), None);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -316,7 +372,7 @@ mod tests {
     /// Every request for a key cloud-api did not accept asks cloud-api again.
     #[tokio::test]
     async fn asks_again_until_a_200() {
-        let cache = ApiKeyCache::new();
+        let cache = ApiKeyCache::accepting_for(Duration::ZERO);
         let calls = AtomicUsize::new(0);
         for answer in [
             Answer::Unauthorized,

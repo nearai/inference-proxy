@@ -2297,6 +2297,7 @@ mod tests {
             "VLLM_PROXY_STREAM_ERROR_PEEK_MS",
             "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES",
             "VLLM_PROXY_MODELS_DOCUMENT_URL",
+            "VLLM_PROXY_KEY_CHECK_URL",
             "VLLM_PROXY_DISCOUNT_TO_USER",
             "VLLM_PROXY_ALLOWED_ORG_IDS",
             "VLLM_PROXY_SSE_KEEPALIVE_SECS",
@@ -3130,6 +3131,55 @@ mod tests {
                 "https://cloud-api.test/v1/models",
             );
             assert!(Config::from_env().is_ok());
+
+            env::remove_var("CLOUD_API_URL");
+            gateway_env_cleanup();
+        });
+    }
+
+    #[test]
+    fn test_key_check_url_defaults_to_cloud_api_url() {
+        with_env_vars(&[("MODEL_NAME", "m"), ("TOKEN", "t")], || {
+            gateway_env_cleanup();
+            env::remove_var("CLOUD_API_URL");
+            let config = Config::from_env().unwrap();
+            assert_eq!(config.key_check_url, None);
+
+            env::set_var("CLOUD_API_URL", "https://cloud-api.test/");
+            let config = Config::from_env().unwrap();
+            assert_eq!(
+                config.key_check_url.as_deref(),
+                Some("https://cloud-api.test")
+            );
+
+            // An empty value counts as unset.
+            env::set_var("VLLM_PROXY_KEY_CHECK_URL", "");
+            let config = Config::from_env().unwrap();
+            assert_eq!(
+                config.key_check_url.as_deref(),
+                Some("https://cloud-api.test")
+            );
+
+            // Set: only the key check moves; the usage base stays.
+            env::set_var("VLLM_PROXY_KEY_CHECK_URL", "https://key-check.test/");
+            let config = Config::from_env().unwrap();
+            assert_eq!(
+                config.key_check_url.as_deref(),
+                Some("https://key-check.test")
+            );
+            assert_eq!(
+                config.cloud_api_url.as_deref(),
+                Some("https://cloud-api.test")
+            );
+
+            // Alone it is valid.
+            env::remove_var("CLOUD_API_URL");
+            let config = Config::from_env().unwrap();
+            assert_eq!(
+                config.key_check_url.as_deref(),
+                Some("https://key-check.test")
+            );
+            assert_eq!(config.cloud_api_url, None);
 
             env::remove_var("CLOUD_API_URL");
             gateway_env_cleanup();

@@ -69,9 +69,9 @@ pub(crate) fn with_model(
         .collect()
 }
 
-/// A chat/completions request of a model list, as the two list-only series
-/// label it: the configured model id (never the request's own `model`
-/// string) and the route.
+/// A chat/completions request or a decision batch of a model list, as the
+/// two list-only series label it: the configured model id (never the
+/// request's own `model` string) and the route.
 #[derive(Clone, Copy, Debug)]
 pub struct ModelRequest {
     model: &'static str,
@@ -87,7 +87,8 @@ impl ModelRequest {
 }
 
 /// `inference_proxy_model_requests_total{endpoint, status, model}`: one per
-/// response of a request whose model was resolved, under the status the
+/// response of a request whose model was resolved (that of `/decide/batch`
+/// always is), under the status the
 /// client is sent, whoever decided it: the engine, an upstream failure (502,
 /// 504) or the gateway's own refusal (429, 503). Counted when the status goes
 /// out, like `http_requests_total`, so a stream counts once its 200 is

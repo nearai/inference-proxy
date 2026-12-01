@@ -45,7 +45,7 @@ use crate::config::{
 };
 use crate::engine_load::{self, EngineLoad};
 use crate::error::AppError;
-use crate::model_metrics::ModelLabel;
+use crate::model_metrics::{model_gauge, ModelLabel};
 use crate::reasoning::EffortMap;
 use crate::AppState;
 
@@ -193,22 +193,46 @@ pub struct ModelListConfig {
     pub listed: Vec<ListedModelConfig>,
 }
 
-/// A model this gateway lists in `/v1/models` and serves nothing for: no
-/// backends, pool, probes, admission or client. Something else on the same
-/// host answers for it, for example a route the host's front end sends to
-/// cloud-api, so the aggregator reading this one document still learns about
-/// it. A request naming it here is a `model_not_found`, as for any id the
-/// process does not serve. Every key has the image default, never a
-/// process-level variable: those describe the models this process serves.
+/// A model this gateway lists in `/v1/models` and serves no chat or text
+/// completions for: no pool, probes, admission or engine client. Something
+/// else on the same host answers for it, for example a route the host's front
+/// end sends to cloud-api, so the aggregator reading this one document still
+/// learns about it. A chat or completions request naming it here is a
+/// `model_not_found`, as for any id the process does not serve. The one route
+/// that can be bound to it is `POST /decide/batch` (`decide_batch`). Every key
+/// has the image default, never a process-level variable: those describe the
+/// models this process serves.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListedModelConfig {
     /// The exact cloud-api model name, as for a served model.
     pub id: String,
     /// Declared concurrency on its `/v1/models` entry; `0` = none declared.
+    /// With `decide_batch` it is also the most batches in flight at once, so
+    /// what is declared is what is enforced.
     pub capacity_concurrency: u32,
     /// Declared requests per minute; `0` = none declared.
     pub capacity_requests_per_minute: u64,
     pub discount_to_user: Option<f64>,
+    /// The backend this model's `POST /decide/batch` goes to. At most one
+    /// model of a list has one: the request body names no model.
+    pub decide_batch: Option<DecideBatchConfig>,
+}
+
+/// `decide_batch` of a listed model: where its requests go, and the bearer
+/// they carry there.
+#[derive(Clone, PartialEq)]
+pub struct DecideBatchConfig {
+    pub backend_url: String,
+    pub backend_token: String,
+}
+
+impl std::fmt::Debug for DecideBatchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecideBatchConfig")
+            .field("backend_url", &self.backend_url)
+            .field("backend_token", &"<set>")
+            .finish()
+    }
 }
 
 /// What `load` and `parse` read from a file: the served models and the
@@ -245,9 +269,9 @@ pub struct ModelDefaults {
 }
 
 /// What an entry is validated against besides its own keys: the half of the
-/// admission settings that stays process-level, and whether the process can
-/// bill.
-#[derive(Clone, Debug)]
+/// admission settings that stays process-level, whether the process can bill,
+/// and its own tokens. Not `Debug`: it holds those.
+#[derive(Clone)]
 pub struct ProcessSettings {
     pub admission_ramp_step: u32,
     pub admission_ramp_interval_secs: u64,
@@ -255,6 +279,10 @@ pub struct ProcessSettings {
     pub admission_retry_after_secs: u64,
     /// `CLOUD_API_URL` and `CLOUD_API_USAGE_TOKEN` are both set.
     pub bills_usage: bool,
+    /// `CLOUD_API_URL` is set, so Cloud API keys can be checked.
+    pub checks_keys: bool,
+    /// Every `TOKEN`, and `CLOUD_API_USAGE_TOKEN`.
+    pub own_tokens: Vec<String>,
 }
 
 /// The file: `{"models": [ … ]}`. Unknown keys are refused so a typo cannot
@@ -275,6 +303,16 @@ struct ListedEntry {
     capacity_concurrency: Option<u32>,
     capacity_requests_per_minute: Option<u64>,
     discount_to_user: Option<f64>,
+    decide_batch: Option<DecideBatchEntry>,
+}
+
+/// `decide_batch` as the file writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideBatchEntry {
+    backend_url: String,
+    /// Name of the environment variable holding the backend bearer.
+    backend_token_env: String,
 }
 
 #[derive(Deserialize)]
@@ -433,12 +471,41 @@ pub(crate) fn parse(
     let mut listed = Vec::with_capacity(file.listed_models.len());
     for entry in file.listed_models {
         let id = entry.id.clone();
-        let model =
-            resolve_listed(entry).map_err(|e| anyhow::anyhow!("listed model {id:?}: {e}"))?;
+        let model = resolve_listed(entry, process, lookup)
+            .map_err(|e| anyhow::anyhow!("listed model {id:?}: {e}"))?;
         listed.push(model);
     }
     check_across_models(&models, &listed)?;
+    check_decision_token(&models, &listed, defaults, process)?;
     Ok(ParsedList { models, listed })
+}
+
+/// The decision backend has a bearer of its own: no other token this process
+/// holds has its value, under any variable name.
+fn check_decision_token(
+    models: &[ModelConfig],
+    listed: &[ListedModelConfig],
+    defaults: &ModelDefaults,
+    process: &ProcessSettings,
+) -> anyhow::Result<()> {
+    for model in listed {
+        let Some(backend) = &model.decide_batch else {
+            continue;
+        };
+        let shared = models
+            .iter()
+            .filter_map(|served| served.backend_token.as_ref())
+            .chain(&defaults.backend_token)
+            .chain(&process.own_tokens)
+            .any(|token| token.trim() == backend.backend_token);
+        if shared {
+            anyhow::bail!(
+                "listed model {:?}: `decide_batch` needs a backend token of its own, not the value of another token",
+                model.id
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The id rule of every entry, served or listed: it is compared byte for byte
@@ -456,16 +523,61 @@ fn check_id(id: &str) -> anyhow::Result<()> {
 /// A `listed_models` entry as the process keeps it. Nothing falls back to a
 /// process-level variable: an omitted capacity is not declared and an omitted
 /// discount is the list price.
-fn resolve_listed(entry: ListedEntry) -> anyhow::Result<ListedModelConfig> {
+fn resolve_listed(
+    entry: ListedEntry,
+    process: &ProcessSettings,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> anyhow::Result<ListedModelConfig> {
     check_id(&entry.id)?;
+    let capacity_concurrency = entry.capacity_concurrency.unwrap_or(0);
+    let decide_batch = match entry.decide_batch {
+        Some(_) if capacity_concurrency == 0 => anyhow::bail!(
+            "`decide_batch` needs `capacity_concurrency`: it is also the most requests the route runs at once"
+        ),
+        Some(decide_batch) => Some(resolve_decide_batch(decide_batch, process, lookup)?),
+        None => None,
+    };
     Ok(ListedModelConfig {
         id: entry.id,
-        capacity_concurrency: entry.capacity_concurrency.unwrap_or(0),
+        capacity_concurrency,
         capacity_requests_per_minute: entry.capacity_requests_per_minute.unwrap_or(0),
         discount_to_user: match entry.discount_to_user {
             Some(discount) => validate_discount_to_user(discount, &discount.to_string())?,
             None => None,
         },
+        decide_batch,
+    })
+}
+
+/// TLS only, or plain HTTP to this host.
+fn resolve_decide_batch(
+    entry: DecideBatchEntry,
+    process: &ProcessSettings,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> anyhow::Result<DecideBatchConfig> {
+    let backend_url = urls("decide_batch.backend_url", vec![entry.backend_url])?.remove(0);
+    let parsed = reqwest::Url::parse(&backend_url)?;
+    let local = parsed.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    if parsed.scheme() != "https" && !local {
+        anyhow::bail!("`decide_batch.backend_url` must be https");
+    }
+    if !process.checks_keys {
+        anyhow::bail!("`decide_batch` requires CLOUD_API_URL: it serves Cloud API keys only");
+    }
+    if !process.bills_usage {
+        anyhow::bail!(
+            "`decide_batch` requires billing: CLOUD_API_URL and CLOUD_API_USAGE_TOKEN, or VLLM_PROXY_USAGE_REPORT_TRANSPORT=sqs"
+        );
+    }
+    Ok(DecideBatchConfig {
+        backend_url,
+        backend_token: backend_token_from_env(&entry.backend_token_env, lookup)?,
     })
 }
 
@@ -616,18 +728,21 @@ fn host_caps(
 /// are appended to these), or credentials, which do not belong in the file.
 fn urls(key: &str, raw: Vec<String>) -> anyhow::Result<Vec<String>> {
     raw.into_iter()
-        .map(|url| {
+        .enumerate()
+        .map(|(index, url)| {
             let url = url.trim().trim_end_matches('/').to_string();
             let parsed = match reqwest::Url::parse(&url) {
                 Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => parsed,
-                _ => anyhow::bail!("`{key}`: {url:?} is not an http(s) URL"),
+                _ => anyhow::bail!("`{key}`: entry {index} is not an http(s) URL"),
             };
             // Not echoed: the URL holds the secret.
             if !parsed.username().is_empty() || parsed.password().is_some() {
                 anyhow::bail!("`{key}`: a URL must not carry credentials");
             }
             if parsed.query().is_some() || parsed.fragment().is_some() {
-                anyhow::bail!("`{key}`: {url:?} must be a base URL, without a query or fragment");
+                anyhow::bail!(
+                    "`{key}`: entry {index} must be a base URL, without a query or fragment"
+                );
             }
             Ok(url)
         })
@@ -754,6 +869,15 @@ fn check_across_models(models: &[ModelConfig], listed: &[ListedModelConfig]) -> 
         if !ids.insert(id.as_str()) {
             anyhow::bail!("model {id:?} is listed more than once");
         }
+    }
+    // The body of a decision batch names no model, so one model owns the route.
+    let mut decision_models = listed.iter().filter(|model| model.decide_batch.is_some());
+    if let (Some(first), Some(second)) = (decision_models.next(), decision_models.next()) {
+        anyhow::bail!(
+            "`decide_batch` is on both {:?} and {:?}: one model serves the route",
+            first.id,
+            second.id
+        );
     }
     let (mut backends, mut probes) = (HashMap::new(), HashMap::new());
     for model in models {
@@ -927,6 +1051,99 @@ impl ListedModel {
     }
 }
 
+/// The model behind `POST /decide/batch` at runtime: the listed model with a
+/// `decide_batch` backend. It shares nothing with the served models' lanes.
+pub struct DecideBatch {
+    /// The billing key: the listed model's id.
+    pub id: String,
+    /// `id` as the `model` metric label (see `ServedModel::label`).
+    pub label: &'static str,
+    pub discount_to_user: Option<f64>,
+    /// The whole upstream URL.
+    pub url: String,
+    /// Carries the backend bearer, reaches this backend only and follows no
+    /// redirect.
+    pub client: reqwest::Client,
+    /// How long the backend has for one batch, its body included.
+    pub timeout: Duration,
+    /// One permit for each batch the backend works on (`BatchPlace`).
+    pub in_flight: Arc<tokio::sync::Semaphore>,
+    max_in_flight: u32,
+}
+
+/// The place of one batch in flight, until dropped.
+pub(crate) struct BatchPlace {
+    label: &'static str,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for BatchPlace {
+    fn drop(&mut self) {
+        model_gauge!(Some(self.label), "decide_batch_inflight").decrement(1.0);
+    }
+}
+
+impl DecideBatch {
+    fn start(
+        model: &ListedModelConfig,
+        backend: &DecideBatchConfig,
+        timeout: Duration,
+        client_builder: &dyn Fn(reqwest::header::HeaderMap) -> reqwest::ClientBuilder,
+    ) -> anyhow::Result<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            bearer_value(&model.id, &backend.backend_token)?,
+        );
+        let mut client = client_builder(headers).redirect(reqwest::redirect::Policy::none());
+        if reqwest::Url::parse(&backend.backend_url)?.scheme() == "http" {
+            // Plain HTTP is to this host only, so never through a proxy.
+            client = client.no_proxy();
+        }
+        info!(
+            model = %model.id,
+            max_in_flight = model.capacity_concurrency,
+            timeout_secs = timeout.as_secs(),
+            "Decision batches enabled"
+        );
+        let label: &'static str = Box::leak(model.id.clone().into_boxed_str());
+        model_gauge!(Some(label), "decide_batch_inflight").set(0.0);
+        Ok(Self {
+            id: model.id.clone(),
+            label,
+            discount_to_user: model.discount_to_user,
+            url: format!(
+                "{}{}",
+                backend.backend_url,
+                crate::routes::ROUTE_DECIDE_BATCH
+            ),
+            client: client.build()?,
+            timeout,
+            in_flight: Arc::new(tokio::sync::Semaphore::new(
+                model.capacity_concurrency as usize,
+            )),
+            max_in_flight: model.capacity_concurrency,
+        })
+    }
+
+    /// A place in flight, or `None` while all of them are taken.
+    pub(crate) fn try_place(&self) -> Option<BatchPlace> {
+        let permit = self.in_flight.clone().try_acquire_owned().ok()?;
+        model_gauge!(Some(self.label), "decide_batch_inflight").increment(1.0);
+        Some(BatchPlace {
+            label: self.label,
+            _permit: permit,
+        })
+    }
+
+    /// Resolves once no batch is in flight. For shutdown, between the end of
+    /// the server and the time given to pending usage reports: a batch goes on
+    /// when its caller has left, and reports its usage at its end.
+    pub async fn idle(&self) {
+        let _ = self.in_flight.acquire_many(self.max_in_flight).await;
+    }
+}
+
 /// The served models (`AppState::models`), and the listed-only ones that
 /// `/v1/models` publishes next to them.
 pub struct ModelList {
@@ -934,6 +1151,7 @@ pub struct ModelList {
     by_id: HashMap<String, usize>,
     listed: Vec<ListedModel>,
     listed_by_id: HashMap<String, usize>,
+    decide_batch: Option<Arc<DecideBatch>>,
 }
 
 impl ModelList {
@@ -951,6 +1169,7 @@ impl ModelList {
         config: &Config,
         http_client: &reqwest::Client,
         backend_client: &dyn Fn(reqwest::header::HeaderMap) -> anyhow::Result<reqwest::Client>,
+        client_builder: &dyn Fn(reqwest::header::HeaderMap) -> reqwest::ClientBuilder,
     ) -> anyhow::Result<Self> {
         let list = config
             .model_list
@@ -1070,11 +1289,21 @@ impl ModelList {
             .enumerate()
             .map(|(index, model)| (model.config.id.clone(), index))
             .collect();
+        let timeout =
+            crate::routes::decide::UPSTREAM_TIMEOUT.min(Duration::from_secs(config.timeout_secs));
+        let decide_batch = list
+            .listed
+            .iter()
+            .find_map(|model| Some((model, model.decide_batch.as_ref()?)))
+            .map(|(model, backend)| DecideBatch::start(model, backend, timeout, client_builder))
+            .transpose()?
+            .map(Arc::new);
         Ok(Self {
             models,
             by_id,
             listed,
             listed_by_id,
+            decide_batch,
         })
     }
 
@@ -1104,6 +1333,12 @@ impl ModelList {
 
     pub fn get_listed(&self, id: &str) -> Option<&ListedModel> {
         self.listed_by_id.get(id).map(|index| &self.listed[*index])
+    }
+
+    /// The model behind `POST /decide/batch`, if the list has one. The route
+    /// exists only then (`routes::build_router_for`).
+    pub fn decide_batch(&self) -> Option<&Arc<DecideBatch>> {
+        self.decide_batch.as_ref()
     }
 
     /// The model the request body names: an exact match of its `model`
@@ -1142,6 +1377,9 @@ pub struct Process<'a> {
     /// Builds a client with these default headers and the process's pool and
     /// timeout settings: one for each model that has a bearer or a priority.
     pub backend_client: &'a dyn Fn(reqwest::header::HeaderMap) -> anyhow::Result<reqwest::Client>,
+    /// What `backend_client` builds from, before it is built: the
+    /// `decide_batch` backend's client adds its own policy (`DecideBatch`).
+    pub client_builder: &'a dyn Fn(reqwest::header::HeaderMap) -> reqwest::ClientBuilder,
 }
 
 /// The whole state of a process in list mode, with every model's background
@@ -1159,8 +1397,9 @@ pub fn app_state(process: Process<'_>) -> anyhow::Result<AppState> {
         http_client,
         metrics_handle,
         backend_client,
+        client_builder,
     } = process;
-    let models = ModelList::start(&config, &http_client, backend_client)?;
+    let models = ModelList::start(&config, &http_client, backend_client, client_builder)?;
     // What every model's lane shares; each model's own numbers are on its
     // "Serving model" line.
     info!(
@@ -1224,21 +1463,26 @@ pub fn app_state(process: Process<'_>) -> anyhow::Result<AppState> {
     })
 }
 
+/// A backend bearer as a header value that is never logged.
+fn bearer_value(id: &str, token: &str) -> anyhow::Result<reqwest::header::HeaderValue> {
+    let mut value =
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            anyhow::anyhow!("model {id:?}: the backend token is not a valid header value")
+        })?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 /// The default headers of a model's backend client: its bearer and its
 /// priority, so neither can be attached to a request to cloud-api or to
 /// another model's backends.
 fn backend_headers(model: &ModelConfig) -> anyhow::Result<reqwest::header::HeaderMap> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = &model.backend_token {
-        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "model {:?}: the backend token is not a valid header value",
-                    model.id
-                )
-            })?;
-        value.set_sensitive(true);
-        headers.insert(reqwest::header::AUTHORIZATION, value);
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            bearer_value(&model.id, token)?,
+        );
     }
     if let Some(priority) = model.backend_priority {
         headers.insert(

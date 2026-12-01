@@ -1764,6 +1764,13 @@ impl Config {
                     config.cloud_api_usage_token.is_some(),
                     &config.usage_report_transport,
                 ),
+                checks_keys: config.cloud_api_url.is_some(),
+                own_tokens: config
+                    .tokens
+                    .iter()
+                    .chain(&config.cloud_api_usage_token)
+                    .cloned()
+                    .collect(),
             };
             let crate::model_list::ParsedList { models, listed } =
                 crate::model_list::load(&path, &defaults, &process, &|name| env::var(name).ok())?;

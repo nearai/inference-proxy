@@ -3250,6 +3250,16 @@ async fn a_decision_batch_the_gateway_cannot_take_is_refused_before_the_backend(
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{limit}");
     }
 
+    // A body that ends early is the caller's error, not a server error.
+    let cut = futures_util::stream::iter([
+        Ok(bytes::Bytes::from_static(b"{")),
+        Err(std::io::Error::other("the caller left")),
+    ]);
+    let request = decide(Some(CUSTOMER), Body::from_stream(cut));
+    let response = gateway.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!text_body(response).await.contains("left"));
+
     // A caller that expects an encrypted answer must not get a plain one.
     let mut request = decide(Some(CUSTOMER), BATCH);
     for (name, value) in [
@@ -3583,6 +3593,13 @@ async fn the_binary_logs_nothing_of_a_batch_or_its_answer() {
             false,
             0,
         ),
+        (
+            "left-and-failed",
+            one_second,
+            http("500 Error", json, refusal),
+            false,
+            0,
+        ),
     ];
     let script = cases.clone();
     let (backend, reached) = scripted_backend(move |request| {
@@ -3623,7 +3640,7 @@ async fn the_binary_logs_nothing_of_a_batch_or_its_answer() {
     let mut expected = std::collections::BTreeMap::new();
     for (case, _, _, _, status) in &cases {
         let id = new_id();
-        if *case == "left" {
+        if case.starts_with("left") {
             let before = reached.load(std::sync::atomic::Ordering::SeqCst);
             let at_the_backend = async {
                 while reached.load(std::sync::atomic::Ordering::SeqCst) == before {
@@ -3639,15 +3656,12 @@ async fn the_binary_logs_nothing_of_a_batch_or_its_answer() {
             assert_eq!(response.status().as_u16(), *status, "{case}");
             response.bytes().await.unwrap();
         }
-        let completed = matches!(*case, "answered" | "unanswered" | "left");
-        expected.insert(
-            id,
-            if completed {
-                "request completed"
-            } else {
-                "request finished"
-            },
-        );
+        let line = match *case {
+            "answered" | "unanswered" | "left" => "request completed",
+            "left-and-failed" => "request cancelled",
+            _ => "request finished",
+        };
+        expected.insert(id, line);
     }
     let refused = new_id();
     let response = send("answered", "sk-live-marker-key", &refused)
@@ -3748,6 +3762,15 @@ async fn the_binary_refuses_a_decision_backend_it_could_not_serve() {
         ),
         (
             vec![cloud, usage, token("usage-secret")],
+            "needs a backend token of its own",
+        ),
+        (
+            vec![
+                cloud,
+                usage,
+                ("TOKEN", "first-token, test-token"),
+                token("test-token"),
+            ],
             "needs a backend token of its own",
         ),
     ] {

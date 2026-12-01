@@ -162,7 +162,8 @@ task). A third, `inference_proxy_model_reasoning_effort_mapped_total{effort,mode
 counts the requests a model's `reasoning_effort_map` changed
 (`reasoning::apply_effort_map`), and a fourth,
 `inference_proxy_model_system_messages_merged_total{model}`, the requests
-`merge_system_messages` rewrote. A new per-model setting needs a `ModelConfig`
+`merge_system_messages` rewrote. The fifth is a gauge,
+`decide_batch_inflight{model}` (`model_list::BatchPlace`). A new per-model setting needs a `ModelConfig`
 field, a file key, a `ModelDefaults` fallback and `Config::single_model`
 (`reasoning_effort_map` and `merge_system_messages` are the two keys without a
 variable, so without a fallback: `single_model` gives the empty map and

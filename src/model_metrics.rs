@@ -15,7 +15,8 @@
 //! failed streams of each model. A process that serves one model emits
 //! neither. (Two more list-only series count requests a per-model setting
 //! rewrote: `reasoning::apply_effort_map`'s for a `reasoning_effort_map`, and
-//! `system_messages::merge_system_messages`'s for `merge_system_messages`.)
+//! `system_messages::merge_system_messages`'s for `merge_system_messages`. A
+//! third is the gauge of a `decide_batch` model: `model_list::BatchPlace`.)
 
 use axum::response::{IntoResponse, Response};
 

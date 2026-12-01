@@ -1329,7 +1329,7 @@ With one model there is no `model` label on any series: existing dashboards
 and alerts match on exactly those label sets. `src/model_metrics.rs` is where
 the difference lives.
 
-Four series exist in list mode only. Two of them count responses:
+Five series exist in list mode only. Two of them count responses:
 `http_requests_total` and `http_errors_total` stay process-wide, so without
 these an error rate could not be read per model:
 
@@ -1388,6 +1388,10 @@ The fourth, `inference_proxy_model_system_messages_merged_total{model}`,
 exists for a model with `merge_system_messages`: one per request whose system
 messages were merged into the first message (see
 [System messages a model takes only first](#system-messages-a-model-takes-only-first)).
+
+The fifth, `decide_batch_inflight{model}`, is a gauge and exists for a model
+with a `decide_batch` backend: its batches in flight (see
+[Decision batches](#decision-batches)).
 
 Startup logs one "Serving model" line per model with its effective settings
 (the backend token only as `backend_token=true|false`) and a "Model list

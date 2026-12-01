@@ -88,8 +88,16 @@ async fn serve(
     proxy::ensure_direct_billing_available(Some(&reporter))?;
 
     // Before a place is taken, so that a slow upload holds none.
-    let body =
-        read_body_with_limit(body, MAX_REQUEST_BYTES.min(state.config.max_request_size)).await?;
+    let body = read_body_with_limit(body, MAX_REQUEST_BYTES.min(state.config.max_request_size))
+        .await
+        .map_err(|error| match error {
+            // The caller left, or sent less than it said: no error of this
+            // server, and it is counted under the model.
+            AppError::Internal(_) => {
+                AppError::BadRequest("Could not read the request body".to_string())
+            }
+            error => error,
+        })?;
     let retry_after_secs = state.config.admission_retry_after_secs.max(1);
     let place = model.try_place().ok_or(AppError::Overloaded {
         reason: "decide_batch_in_flight",

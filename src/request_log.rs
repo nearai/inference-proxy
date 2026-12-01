@@ -817,6 +817,42 @@ mod tests {
         assert_eq!(lines[0]["org_id"], "org-1");
     }
 
+    /// A client that left before any response is logged at once. A decision
+    /// batch goes on without it, so its line waits for the batch to end, and a
+    /// completion line replaces it.
+    #[test]
+    fn a_client_that_left_before_the_response_is_logged_once_its_request_is_over() {
+        use crate::routes::*;
+        let (captured, _subscriber) = capture();
+        for (route, at_once) in [
+            (ROUTE_CHAT_COMPLETIONS, true),
+            (ROUTE_COMPLETIONS, true),
+            (ROUTE_EMBEDDINGS, true),
+            (ROUTE_DECIDE_BATCH, false),
+        ] {
+            let before = captured.messages().len();
+            // `record` stands for what the request still holds.
+            let (record, guard) = guard_for(route);
+            record.publish_identity("req-1", identity());
+            drop(guard);
+            let logged = captured.messages().len() - before;
+            assert_eq!(logged, usize::from(at_once), "{route}");
+            drop(record);
+            let lines = captured.messages();
+            assert_eq!(lines.len() - before, 1, "{route}");
+            assert_eq!(lines[before]["message"], "request cancelled");
+            assert_eq!(lines[before]["phase"], "before_response");
+            assert_eq!(lines[before]["route"], route);
+        }
+        let before = captured.messages().len();
+        let (record, guard) = guard_for(ROUTE_DECIDE_BATCH);
+        record.publish_identity("req-1", identity());
+        drop(guard);
+        record.mark_completion_logged();
+        drop(record);
+        assert_eq!(captured.messages().len(), before);
+    }
+
     #[tokio::test]
     async fn sent_body_logs_a_finish_line_unless_a_completion_line_was_written() {
         let (captured, _subscriber) = capture();

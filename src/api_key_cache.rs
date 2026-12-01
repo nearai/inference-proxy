@@ -24,8 +24,8 @@ const SLOT_IDLE_FOR: Duration = Duration::from_secs(60);
 const CAPACITY: u64 = 10_000;
 
 /// Remembers a 200 for `ACCEPTED_FOR`; later requests in that window reuse
-/// it. After it, or after a refusal, the key is checked again. A refusal or incomplete identity is
-/// never kept. Keyed by the SHA-256 of the key, never the key itself.
+/// it. After it, or after a refusal, the key is checked again. A refusal
+/// or incomplete identity is never kept. Keyed by the SHA-256 of the key, never the key itself.
 ///
 /// Requests for a key that needs checking wait for the check in flight
 /// rather than each calling cloud-api. Once a check is not a 200, nobody

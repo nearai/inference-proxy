@@ -414,8 +414,8 @@ impl RequireAuth {
                 // Fallback: validate sk- tokens against cloud API
                 if token.starts_with("sk-") {
                     if let Some(key_check_url) = &state.config.key_check_url {
-                        // Cloud API checks credit and revocation for each
-                        // request; concurrent checks for one key coalesce.
+                        // An accepted key is reused for ACCEPTED_FOR; refusals are
+                        // never kept. Concurrent checks for one key coalesce.
                         let subject = state
                             .api_key_cache
                             .subject(token, || {

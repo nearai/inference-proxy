@@ -53,8 +53,8 @@ pub struct Load {
 }
 
 /// One replica's state within a [`HostReport`]. Replica identity is the
-/// position (`index`) in `BackendPool::backends()` order (base backends
-/// first, then long-context) — there is no separate replica id string.
+/// position (`index`) in `BackendPool::backends()` order — there is no
+/// separate replica id string.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReplicaState {
     pub index: u32,

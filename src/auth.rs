@@ -169,17 +169,6 @@ pub(crate) fn token_eq(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-/// Whether the request presents one of the proxy's own config tokens (`TOKEN`)
-/// as its bearer. For a route that answers everyone but says more to the
-/// operator; `RequireTrustedAuth` is the extractor that refuses everyone else.
-pub(crate) fn presents_config_token(headers: &axum::http::HeaderMap, config: &Config) -> bool {
-    headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|header| header.strip_prefix("Bearer "))
-        .is_some_and(|token| config.config_token_caller(token).is_some())
-}
-
 /// Classify a `reqwest::Error` into a coarse bucket so failure modes are
 /// distinguishable in logs and metrics. The raw `Display` is the same string
 /// (`"error sending request for url ..."`) for connect/RST/EOF/etc, which is
@@ -428,8 +417,9 @@ impl RequireAuth {
                                 )
                             })
                             .await?;
-                        // Apply lane policy before checking accounting readiness;
-                        // a refused key cannot start billable work.
+                        // Apply the organization allowlist before checking
+                        // accounting readiness; a refused key cannot start
+                        // billable work.
                         if !state.config.allowed_org_ids.is_empty()
                             && !subject.org_id.as_deref().is_some_and(|org| {
                                 state.config.allowed_org_ids.iter().any(|a| a == org)
@@ -445,15 +435,14 @@ impl RequireAuth {
                             return Err(AppError::Forbidden);
                         }
                         // A direct-key response must have enough server-side
-                        // identity and transport configuration to record usage.
+                        // identity and configuration to record usage.
                         // Otherwise successful inference would be unattributable.
                         if !subject.has_billing_identity()
-                            || (state.usage_report_delivery.is_http()
-                                && state
-                                    .config
-                                    .cloud_api_usage_token
-                                    .as_deref()
-                                    .is_none_or(str::is_empty))
+                            || state
+                                .config
+                                .cloud_api_usage_token
+                                .as_deref()
+                                .is_none_or(str::is_empty)
                         {
                             tracing::error!(
                                 has_org = subject.org_id.is_some(),

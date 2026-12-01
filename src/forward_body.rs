@@ -9,10 +9,9 @@
 //!    that cannot be inlined is refused, so no URL reaches the engine.
 //!
 //! Both halves find media with the same walker (`media_refs.rs`). The chat
-//! route runs the two halves at separate points (inlining after its admission
-//! precheck, so a request the lane cannot take fetches nothing); every other
-//! route calls [`prepare`]. Which routes do what is declared in
-//! `routes::POST_ROUTES`.
+//! route runs the two halves at separate points (inlining after its content
+//! policy, so a refused request fetches nothing); every other route calls
+//! [`prepare`]. Which routes do what is declared in `routes::POST_ROUTES`.
 
 use serde_json::Value;
 

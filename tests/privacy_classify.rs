@@ -99,13 +99,7 @@ async fn privacy_classify_forwards_only_protocol_headers_and_trusted_context() {
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
         .mount(&backend)
         .await;
-    let app = build_test_app(
-        &backend.uri(),
-        TestAppOptions {
-            backend_token: Some("test-backend-token".into()),
-            ..Default::default()
-        },
-    );
+    let app = build_test_app(&backend.uri(), TestAppOptions::default());
     let protocol_headers = [
         ("content-type", "application/json"),
         ("content-encoding", "identity"),
@@ -138,10 +132,14 @@ async fn privacy_classify_forwards_only_protocol_headers_and_trusted_context() {
     for (name, value) in protocol_headers {
         assert_eq!(headers[name], value, "{name}");
     }
-    assert_eq!(headers["authorization"], "Bearer test-backend-token");
     assert_eq!(headers["x-org-id"], "org-test");
     assert!(headers.contains_key("x-request-id"));
-    for name in ["cookie", "x-forwarded-for", "x-custom-header"] {
+    for name in [
+        "authorization",
+        "cookie",
+        "x-forwarded-for",
+        "x-custom-header",
+    ] {
         assert!(!headers.contains_key(name), "{name}");
     }
 }

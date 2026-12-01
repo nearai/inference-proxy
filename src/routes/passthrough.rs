@@ -234,6 +234,11 @@ pub async fn images_edits(
         &headers,
         state.config.min_e2ee_version,
     )?;
+    if enc_ctx.as_ref().is_some_and(|c| c.version == 4) {
+        return Err(AppError::BadRequest(
+            "X-Encryption-Version: 4 is not supported for multipart media uploads".to_string(),
+        ));
+    }
     let max_size = state.config.max_image_request_size;
     let mut form = reqwest::multipart::Form::new();
     let mut total_size: usize = 0;
@@ -320,6 +325,8 @@ pub async fn images_edits(
         request_hash: None,
         response_transform,
         chunk_transform: None,
+        stream_end_transform: None,
+        replay_enc: None,
         backend_guard: target.backend_guard,
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
         sse_keepalive_secs: 0,
@@ -350,6 +357,11 @@ pub async fn audio_transcriptions(
         &headers,
         state.config.min_e2ee_version,
     )?;
+    if enc_ctx.as_ref().is_some_and(|c| c.version == 4) {
+        return Err(AppError::BadRequest(
+            "X-Encryption-Version: 4 is not supported for multipart media uploads".to_string(),
+        ));
+    }
     let max_size = state.config.max_audio_request_size;
     let mut form = reqwest::multipart::Form::new();
     let mut total_size: usize = 0;
@@ -433,6 +445,8 @@ pub async fn audio_transcriptions(
         request_hash: None,
         response_transform,
         chunk_transform: None,
+        stream_end_transform: None,
+        replay_enc: None,
         backend_guard: target.backend_guard,
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
         sse_keepalive_secs: 0,
@@ -492,58 +506,103 @@ async fn json_passthrough_encrypted(
     // When inactive, validate JSON but forward the original bytes to
     // preserve the exact request body for hashing, unless the adapter has to
     // be set on it (the signature then still binds the body the client sent).
-    let (forward_body, original_request_hash, response_transform) = if let Some(ctx) = enc_ctx {
-        // Hash original client-sent body before decryption for signatures
-        let original_hash = hex::encode(sha2::Sha256::digest(&request_body));
-        let mut request_json = proxy::parse_json_object(&request_body)?;
-        validate_rerank_document_count(endpoint, &request_json)?;
-        encryption::decrypt_request_fields(&mut request_json, endpoint, &ctx, &state.signing)?;
-        guard_image_generation_fields(&state, endpoint, &request_json)?;
-        crate::model_list::guard_passthrough_body(&state, &request_json)?;
-        guard_direct_model(&state, &request_json, direct_key)?;
-        validate_image_count(endpoint, &request_json)?;
-        validate_rerank_document_count(endpoint, &request_json)?;
-        crate::forward_body::prepare(
-            &state.config,
-            crate::forward_body::Rules::Passthrough,
-            &mut request_json,
-        )
-        .await?;
-        if with_lora {
-            crate::model_list::apply_backend_lora(&state, &mut request_json);
-        }
-        let modified =
-            serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
-        let transform = encryption::make_response_transform(endpoint, ctx, state.signing.clone());
-        (modified, Some(original_hash), Some(transform))
-    } else {
-        let mut request_json = proxy::parse_json_object(&request_body)?;
-        validate_rerank_document_count(endpoint, &request_json)?;
-        guard_image_generation_fields(&state, endpoint, &request_json)?;
-        crate::model_list::guard_passthrough_body(&state, &request_json)?;
-        guard_direct_model(&state, &request_json, direct_key)?;
-        validate_image_count(endpoint, &request_json)?;
-        // The field rules and media inlining (`forward_body.rs`). A changed
-        // body is re-serialized, like the adapter below; otherwise the
-        // original bytes go through.
-        let changed = crate::forward_body::prepare(
-            &state.config,
-            crate::forward_body::Rules::Passthrough,
-            &mut request_json,
-        )
-        .await?;
-        if with_lora || changed {
+    let (forward_body, original_request_hash, response_transform, replay_enc, is_v4) =
+        if let Some(ctx) = enc_ctx {
+            let is_v4 = ctx.version == 4;
+            // Hash original client-sent body before decryption for signatures
             let original_hash = hex::encode(sha2::Sha256::digest(&request_body));
-            if with_lora {
-                crate::model_list::apply_backend_lora(&state, &mut request_json);
+            let mut request_json = proxy::parse_json_object(&request_body)?;
+            if !is_v4 {
+                validate_rerank_document_count(endpoint, &request_json)?;
             }
-            let modified =
-                serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
-            (modified, Some(original_hash), None)
+            let active_enc = encryption::decrypt_request(
+                &mut request_json,
+                endpoint,
+                ctx,
+                &state.signing,
+                &state.e2ee_replay_cache,
+            )?;
+            let post_decrypt: Result<Vec<u8>, AppError> = async {
+                guard_image_generation_fields(&state, endpoint, &request_json)?;
+                if is_v4 {
+                    // Strip any client-supplied `cache_salt` on non-completion
+                    // passthrough endpoints so a tenant cannot inject an
+                    // unscoped cache partition key inside an encrypted envelope.
+                    if let Some(obj) = request_json.as_object_mut() {
+                        obj.remove(crate::cache_salt::CACHE_SALT_FIELD);
+                    }
+                    enforce_v4_image_response_format(endpoint, &mut request_json)?;
+                    validate_v4_rerank_contract(endpoint, &request_json)?;
+                    validate_v4_score_contract(endpoint, &request_json)?;
+                }
+                crate::model_list::guard_passthrough_body(&state, &request_json)?;
+                guard_direct_model(&state, &request_json, direct_key)?;
+                validate_image_count(endpoint, &request_json)?;
+                validate_rerank_document_count(endpoint, &request_json)?;
+                crate::forward_body::prepare(
+                    &state.config,
+                    crate::forward_body::Rules::Passthrough,
+                    &mut request_json,
+                )
+                .await?;
+                if with_lora {
+                    crate::model_list::apply_backend_lora(&state, &mut request_json);
+                }
+                serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))
+            }
+            .await;
+            let modified = match post_decrypt {
+                Ok(m) => m,
+                Err(err) => {
+                    if err.is_guaranteed_pre_execution_failure() {
+                        active_enc.release_replay();
+                    } else {
+                        active_enc.commit_replay();
+                    }
+                    return Err(err.for_encrypted_v4_post_decrypt(is_v4));
+                }
+            };
+            let replay_enc = active_enc.clone();
+            let transform = encryption::make_active_response_transform(
+                endpoint,
+                active_enc,
+                state.signing.clone(),
+            );
+            (
+                modified,
+                Some(original_hash),
+                Some(transform),
+                Some(replay_enc),
+                is_v4,
+            )
         } else {
-            (request_body, None, None)
-        }
-    };
+            let mut request_json = proxy::parse_json_object(&request_body)?;
+            validate_rerank_document_count(endpoint, &request_json)?;
+            guard_image_generation_fields(&state, endpoint, &request_json)?;
+            crate::model_list::guard_passthrough_body(&state, &request_json)?;
+            guard_direct_model(&state, &request_json, direct_key)?;
+            validate_image_count(endpoint, &request_json)?;
+            // The field rules and media inlining (`forward_body.rs`). A changed
+            // body is re-serialized, like the adapter below; otherwise the
+            // original bytes go through.
+            let changed = crate::forward_body::prepare(
+                &state.config,
+                crate::forward_body::Rules::Passthrough,
+                &mut request_json,
+            )
+            .await?;
+            if with_lora || changed {
+                let original_hash = hex::encode(sha2::Sha256::digest(&request_body));
+                if with_lora {
+                    crate::model_list::apply_backend_lora(&state, &mut request_json);
+                }
+                let modified =
+                    serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
+                (modified, Some(original_hash), None, None, false)
+            } else {
+                (request_body, None, None, None, false)
+            }
+        };
 
     let target = passthrough_target(&state, url_override, pool_path);
     let opts = ProxyOpts {
@@ -558,6 +617,8 @@ async fn json_passthrough_encrypted(
         request_hash: original_request_hash,
         response_transform,
         chunk_transform: None,
+        stream_end_transform: None,
+        replay_enc: replay_enc.clone(),
         backend_guard: target.backend_guard,
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
         sse_keepalive_secs: 0,
@@ -572,7 +633,107 @@ async fn json_passthrough_encrypted(
         first_token_deadline: None,
     };
 
-    proxy::proxy_json_request(target.client, &target.url, forward_body, opts).await
+    let result = proxy::proxy_json_request(target.client, &target.url, forward_body, opts).await;
+    match result {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            if let Some(ref enc) = replay_enc {
+                if err.is_guaranteed_pre_execution_failure() {
+                    enc.release_replay();
+                } else {
+                    enc.commit_replay();
+                }
+            }
+            Err(err.for_encrypted_v4_post_decrypt(is_v4))
+        }
+    }
+}
+
+/// Enforce `response_format == "b64_json"` inside the TEE for E2EE v4 image
+/// generation so renderers cannot publish or return external URLs.
+fn enforce_v4_image_response_format(
+    endpoint: Endpoint,
+    request: &mut serde_json::Value,
+) -> Result<(), AppError> {
+    if !matches!(endpoint, Endpoint::ImagesGenerations) {
+        return Ok(());
+    }
+    let Some(obj) = request.as_object_mut() else {
+        return Ok(());
+    };
+    match obj.get("response_format") {
+        None | Some(serde_json::Value::Null) => {
+            obj.insert(
+                "response_format".to_string(),
+                serde_json::Value::String("b64_json".to_string()),
+            );
+            Ok(())
+        }
+        Some(serde_json::Value::String(s)) if s == "b64_json" => Ok(()),
+        Some(_) => Err(AppError::BadRequest(
+            "E2EE v4 image generation only supports response_format 'b64_json'".to_string(),
+        )),
+    }
+}
+
+/// Maximum byte length for each `/v1/score` text input (matches cloud-api).
+const MAX_SCORE_TEXT_LENGTH: usize = 100_000;
+/// Maximum document count for E2EE v4 `/v1/rerank` requests (matches cloud-api).
+const MAX_V4_RERANK_DOCUMENTS: usize = 1_000;
+
+/// Enforce the public gateway `/v1/rerank` contract inside the TEE for E2EE v4:
+/// non-empty trimmed `query`, 1..=1000 non-empty trimmed `documents` strings.
+/// (`top_n` >= 1 and boolean `return_documents` are validated in `encryption_v4`.)
+fn validate_v4_rerank_contract(
+    endpoint: Endpoint,
+    request: &serde_json::Value,
+) -> Result<(), AppError> {
+    if !matches!(endpoint, Endpoint::Rerank) {
+        return Ok(());
+    }
+    let query = request
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| AppError::BadRequest("Invalid encrypted request".to_string()))?;
+    let _ = query;
+    let docs = request
+        .get("documents")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty() && arr.len() <= MAX_V4_RERANK_DOCUMENTS)
+        .ok_or_else(|| AppError::BadRequest("Invalid encrypted request".to_string()))?;
+    for doc in docs {
+        let valid = doc.as_str().is_some_and(|s| !s.trim().is_empty());
+        if !valid {
+            return Err(AppError::BadRequest(
+                "Invalid encrypted request".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce the public gateway `/v1/score` contract inside the TEE for E2EE v4:
+/// both `text_1` and `text_2` are required non-empty trimmed strings <= 100,000 bytes.
+fn validate_v4_score_contract(
+    endpoint: Endpoint,
+    request: &serde_json::Value,
+) -> Result<(), AppError> {
+    if !matches!(endpoint, Endpoint::Score) {
+        return Ok(());
+    }
+    for key in ["text_1", "text_2"] {
+        let valid = request
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty() && text.len() <= MAX_SCORE_TEXT_LENGTH);
+        if !valid {
+            return Err(AppError::BadRequest(
+                "Invalid encrypted request".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn guard_direct_model(

@@ -33,9 +33,9 @@ use crate::auth::RequireAuth;
 use crate::encryption::ChunkTransform;
 use crate::error::AppError;
 use crate::proxy::{
-    add_direct_inference_id, direct_stream_billing_id, make_usage_reporter, normalize_chat_chunk,
-    record_completed_request, report_stream_usage_on_finalize, tenant_context_label,
-    StreamingGuard,
+    add_direct_inference_id, content_type_is_event_stream, direct_stream_billing_id,
+    extract_json_error, make_usage_reporter, normalize_chat_chunk, record_completed_request,
+    report_stream_usage_on_finalize, tenant_context_label, StreamingGuard,
 };
 use crate::{AppState, TracingIds};
 
@@ -115,15 +115,24 @@ pub fn web_context_search_count(request_json: &Value) -> Result<Option<u32>, Str
 ///
 /// `request_hash` is the SHA-256 of the original wire body, used unchanged in
 /// the signed text — signature semantics match the non-loop path.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_chat_completion(
     state: AppState,
     auth: RequireAuth,
     tracing_ids: TracingIds,
     request_hash: String,
     mut request_json: Value,
-    chunk_transform: Option<ChunkTransform>,
+    stream_transforms: Option<(
+        ChunkTransform,
+        Option<crate::encryption::StreamEndTransform>,
+    )>,
+    replay_enc: Option<crate::encryption::ActiveEncryption>,
     count: Option<u32>,
 ) -> Result<Response, AppError> {
+    let (chunk_transform, stream_end_transform) = match stream_transforms {
+        Some((ct, et)) => (Some(ct), et),
+        None => (None, None),
+    };
     let request_started_at = Instant::now();
     // Rewrite our namespaced tool into a standard OpenAI `function` so the
     // upstream engine (vLLM/SGLang) emits tool_calls in its usual shape.
@@ -171,14 +180,38 @@ pub async fn run_chat_completion(
     // when this first call succeeds do we return 200 + spawn the loop.
     let first_request_body =
         serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
-    let first_response = send_upstream(
+    let first_response = match send_upstream(
         &state.backend_client,
         &upstream_url,
         first_request_body,
         &tracing_ids,
     )
     .await
-    .map_err(|err| err.for_encrypted_request(chunk_transform.is_some()))?;
+    {
+        Ok(resp) => {
+            if let Some(ref enc) = replay_enc {
+                enc.commit_replay();
+            }
+            if stream_end_transform.is_some() && !content_type_is_event_stream(resp.headers()) {
+                return Err(AppError::UpstreamParsed {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: "Upstream did not return text/event-stream for encrypted stream"
+                        .to_string(),
+                    error_type: "upstream_error".to_string(),
+                }
+                .for_encrypted_request(true));
+            }
+            resp
+        }
+        Err(err) => {
+            if !err.is_guaranteed_pre_execution_failure() {
+                if let Some(ref enc) = replay_enc {
+                    enc.commit_replay();
+                }
+            }
+            return Err(err.for_encrypted_request(chunk_transform.is_some()));
+        }
+    };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
@@ -206,9 +239,16 @@ pub async fn run_chat_completion(
         // duration, the same way `proxy_streaming_request` does.
         let _streaming_guard = StreamingGuard::new();
         let _backend_guard = backend_guard;
-        // Owned here, not by `drive_loop`, so the usage observed before a
-        // mid-loop failure survives the `Err` and is still billed.
+        // Owned here, not by `drive_loop`, so the usage and metadata observed
+        // before a mid-loop failure survive an `Err` for billing and v4 aborts.
         let mut usage = UsageTally::default();
+        let mut last_meta = crate::encryption::StreamEndMetadata {
+            id: None,
+            object: Some("chat.completion.chunk".to_string()),
+            created: None,
+            model: Some(model_name.clone()),
+        };
+        let mut terminal_emitted = false;
         let outcome = drive_loop(
             LoopCtx {
                 client: &http_client,
@@ -217,6 +257,7 @@ pub async fn run_chat_completion(
                 request_json: &mut request_json,
                 tx: &tx,
                 chunk_transform: chunk_transform.as_ref(),
+                stream_end_transform: stream_end_transform.as_ref(),
                 max_iterations,
                 brave_url: &brave_url,
                 brave_key: &brave_key,
@@ -227,12 +268,17 @@ pub async fn run_chat_completion(
             },
             first_response,
             &mut usage,
+            &mut last_meta,
+            &mut terminal_emitted,
         )
         .await;
 
-        let (input_tokens, output_tokens) = usage.totals();
-        let input_tokens = i64::try_from(input_tokens).unwrap_or(i64::MAX);
-        let output_tokens = i64::try_from(output_tokens).unwrap_or(i64::MAX);
+        let totals = usage.totals();
+        let input_tokens = i64::try_from(totals.prompt_tokens).unwrap_or(i64::MAX);
+        let output_tokens = i64::try_from(totals.completion_tokens).unwrap_or(i64::MAX);
+        let cached_tokens = totals
+            .saw_cached
+            .then(|| i64::try_from(totals.cached_tokens).unwrap_or(i64::MAX));
         let completed_cleanly = outcome
             .as_ref()
             .is_ok_and(|result| result.completed_cleanly);
@@ -246,7 +292,7 @@ pub async fn run_chat_completion(
         // that path, so this is the sole biller.
         report_stream_usage_on_finalize(
             &usage_reporter,
-            Some(((input_tokens, output_tokens), None)),
+            Some(((input_tokens, output_tokens), cached_tokens)),
             billing_id.as_deref(),
             completed_cleanly,
             (
@@ -311,11 +357,34 @@ pub async fn run_chat_completion(
                     ),
                 }
             }
-            Err(_) => {
+            Err(err) => {
                 error!(error_kind = "agent_loop", "Agent loop failed");
-                let _ = tx
-                    .send(Err(std::io::Error::other("agent loop failed")))
+                if let Some(ref end_tx) = stream_end_transform {
+                    let (code, err_type) = match &err {
+                        AppError::Upstream { status, .. } => {
+                            (Some(status.as_u16()), "upstream_error")
+                        }
+                        AppError::UpstreamParsed {
+                            status, error_type, ..
+                        } => (Some(status.as_u16()), error_type.as_str()),
+                        _ => (Some(502), "upstream_error"),
+                    };
+                    let mut dummy_hasher = Sha256::new();
+                    let _ = emit_v4_abort(
+                        &tx,
+                        &mut dummy_hasher,
+                        Some(end_tx),
+                        &last_meta,
+                        &mut terminal_emitted,
+                        code,
+                        err_type,
+                    )
                     .await;
+                } else {
+                    let _ = tx
+                        .send(Err(std::io::Error::other("agent loop failed")))
+                        .await;
+                }
             }
         }
     });
@@ -374,6 +443,7 @@ struct LoopCtx<'a> {
     request_json: &'a mut Value,
     tx: &'a tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     chunk_transform: Option<&'a ChunkTransform>,
+    stream_end_transform: Option<&'a crate::encryption::StreamEndTransform>,
     max_iterations: u32,
     brave_url: &'a str,
     brave_key: &'a str,
@@ -384,6 +454,25 @@ struct LoopCtx<'a> {
     tracing_ids: &'a TracingIds,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct IterUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+    reasoning_tokens: u64,
+    saw_cached: bool,
+    saw_reasoning: bool,
+}
+
+impl IterUsage {
+    fn has_any(&self) -> bool {
+        self.prompt_tokens > 0
+            || self.completion_tokens > 0
+            || self.saw_cached
+            || self.saw_reasoning
+    }
+}
+
 /// Token usage observed so far in one loop. Each upstream call reports
 /// cumulative counts on every chunk (continuous_usage_stats), so the latest
 /// value of the call in progress replaces the previous one, and finished calls
@@ -392,32 +481,61 @@ struct LoopCtx<'a> {
 /// part-way.
 #[derive(Debug, Default)]
 struct UsageTally {
-    finished: (u64, u64),
-    current: (u64, u64),
+    finished: IterUsage,
+    current: IterUsage,
 }
 
 impl UsageTally {
-    /// Latest cumulative (input, output) counts of the call in progress.
-    fn observe(&mut self, input: u64, output: u64) {
-        self.current = (input, output);
+    /// Latest cumulative counts of the call in progress.
+    fn observe(&mut self, sample: IterUsage) {
+        self.current = sample;
     }
 
     /// The call in progress ended: its latest counts are final.
     fn finish_iteration(&mut self) {
-        self.finished = (
-            self.finished.0.saturating_add(self.current.0),
-            self.finished.1.saturating_add(self.current.1),
-        );
-        self.current = (0, 0);
+        self.finished.prompt_tokens = self
+            .finished
+            .prompt_tokens
+            .saturating_add(self.current.prompt_tokens);
+        self.finished.completion_tokens = self
+            .finished
+            .completion_tokens
+            .saturating_add(self.current.completion_tokens);
+        self.finished.cached_tokens = self
+            .finished
+            .cached_tokens
+            .saturating_add(self.current.cached_tokens);
+        self.finished.reasoning_tokens = self
+            .finished
+            .reasoning_tokens
+            .saturating_add(self.current.reasoning_tokens);
+        self.finished.saw_cached |= self.current.saw_cached;
+        self.finished.saw_reasoning |= self.current.saw_reasoning;
+        self.current = IterUsage::default();
     }
 
-    /// (input, output) tokens over every call so far, the one in progress
-    /// included.
-    fn totals(&self) -> (u64, u64) {
-        (
-            self.finished.0.saturating_add(self.current.0),
-            self.finished.1.saturating_add(self.current.1),
-        )
+    /// Cumulative counts over every call so far, the one in progress included.
+    fn totals(&self) -> IterUsage {
+        IterUsage {
+            prompt_tokens: self
+                .finished
+                .prompt_tokens
+                .saturating_add(self.current.prompt_tokens),
+            completion_tokens: self
+                .finished
+                .completion_tokens
+                .saturating_add(self.current.completion_tokens),
+            cached_tokens: self
+                .finished
+                .cached_tokens
+                .saturating_add(self.current.cached_tokens),
+            reasoning_tokens: self
+                .finished
+                .reasoning_tokens
+                .saturating_add(self.current.reasoning_tokens),
+            saw_cached: self.finished.saw_cached || self.current.saw_cached,
+            saw_reasoning: self.finished.saw_reasoning || self.current.saw_reasoning,
+        }
     }
 }
 
@@ -436,6 +554,8 @@ async fn drive_loop(
     ctx: LoopCtx<'_>,
     first_response: reqwest::Response,
     usage: &mut UsageTally,
+    last_meta: &mut crate::encryption::StreamEndMetadata,
+    terminal_emitted: &mut bool,
 ) -> Result<LoopResult, AppError> {
     let mut hasher = Sha256::new();
     let mut chat_id: Option<String> = None;
@@ -467,7 +587,16 @@ async fn drive_loop(
                 created,
             )
             .await?;
-            forward_done(ctx.tx, &mut hasher).await?;
+            forward_done(
+                ctx.tx,
+                &mut hasher,
+                ctx.stream_end_transform,
+                terminal_emitted,
+                chat_id.as_deref(),
+                model_echo.as_deref(),
+                created,
+            )
+            .await?;
             terminated_by = "max_iterations";
             completed_cleanly = true;
             break;
@@ -490,37 +619,87 @@ async fn drive_loop(
                     break;
                 };
                 match send_outcome {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        if ctx.stream_end_transform.is_some()
+                            && !content_type_is_event_stream(r.headers())
+                        {
+                            let _ = emit_v4_abort(
+                                ctx.tx,
+                                &mut hasher,
+                                ctx.stream_end_transform,
+                                last_meta,
+                                terminal_emitted,
+                                Some(502),
+                                "upstream_error",
+                            )
+                            .await;
+                            terminated_by = "upstream_error";
+                            break;
+                        }
+                        r
+                    }
                     Err(AppError::Upstream { status, body }) => {
                         warn!(
                             status = %status,
                             "upstream returned non-2xx mid-loop"
                         );
-                        // Surface the failure to the client as an SSE error
-                        // chunk so they don't see a silent stall. No `[DONE]`
-                        // and no signature — this is not a successful
-                        // completion. The `body` from upstream is dropped
-                        // (not forwarded) because it can contain
-                        // provider-side internals or user data.
+                        // Surface the failure to the client cleanly. Under E2EE
+                        // v4, emit an authenticated `encrypted_abort` terminal
+                        // frame (never sealing an error as an ordinary event).
                         let _ = body;
                         let status_code = status.as_u16();
-                        let code_str = status_code.to_string();
-                        emit_synthetic_error_chunk(
-                            ctx.tx,
-                            ctx.chunk_transform,
-                            &mut hasher,
-                            chat_id.as_deref(),
-                            model_echo.as_deref(),
-                            created,
-                            &format!("upstream returned HTTP {status_code} on a follow-up tool-loop iteration"),
-                            "upstream_error",
-                            Some(&code_str),
-                        )
-                        .await?;
+                        if ctx.stream_end_transform.is_some() {
+                            let _ = emit_v4_abort(
+                                ctx.tx,
+                                &mut hasher,
+                                ctx.stream_end_transform,
+                                last_meta,
+                                terminal_emitted,
+                                Some(status_code),
+                                "upstream_error",
+                            )
+                            .await;
+                        } else {
+                            let code_str = status_code.to_string();
+                            emit_synthetic_error_chunk(
+                                ctx.tx,
+                                ctx.chunk_transform,
+                                &mut hasher,
+                                chat_id.as_deref(),
+                                model_echo.as_deref(),
+                                created,
+                                &format!("upstream returned HTTP {status_code} on a follow-up tool-loop iteration"),
+                                "upstream_error",
+                                Some(&code_str),
+                            )
+                            .await?;
+                        }
                         terminated_by = "upstream_error";
                         break;
                     }
-                    Err(other) => return Err(other),
+                    Err(other) => {
+                        if ctx.stream_end_transform.is_some() {
+                            let (code, err_type) = match &other {
+                                AppError::UpstreamParsed {
+                                    status, error_type, ..
+                                } => (Some(status.as_u16()), error_type.as_str()),
+                                _ => (Some(502), "upstream_error"),
+                            };
+                            let _ = emit_v4_abort(
+                                ctx.tx,
+                                &mut hasher,
+                                ctx.stream_end_transform,
+                                last_meta,
+                                terminal_emitted,
+                                code,
+                                err_type,
+                            )
+                            .await;
+                            terminated_by = "upstream_error";
+                            break;
+                        }
+                        return Err(other);
+                    }
                 }
             }
         };
@@ -533,6 +712,9 @@ async fn drive_loop(
                 tx: ctx.tx,
                 hasher: &mut hasher,
                 chunk_transform: ctx.chunk_transform,
+                stream_end_transform: ctx.stream_end_transform,
+                last_meta,
+                terminal_emitted,
                 rewrite_id_to: if iterations > 1 {
                     chat_id.as_deref()
                 } else {
@@ -549,12 +731,21 @@ async fn drive_loop(
 
         if chat_id.is_none() {
             chat_id = iter_outcome.chat_id.clone();
+            if chat_id.is_some() {
+                last_meta.id = chat_id.clone();
+            }
         }
         if model_echo.is_none() {
             model_echo = iter_outcome.model.clone();
+            if model_echo.is_some() {
+                last_meta.model = model_echo.clone();
+            }
         }
         if created.is_none() {
             created = iter_outcome.created;
+            if created.is_some() {
+                last_meta.created = created;
+            }
         }
 
         debug!(
@@ -577,8 +768,8 @@ async fn drive_loop(
         }
 
         // Upstream surfaced an inline error chunk (e.g. SGLang abort).
-        // The error chunk itself is already on the wire to the client;
-        // we just refuse to forward `[DONE]` or sign over an aborted
+        // The error / abort frame is already on the wire to the client;
+        // we refuse to forward a clean `[DONE]` or sign over an aborted
         // generation.
         if iter_outcome.upstream_error.is_some() {
             terminated_by = "upstream_error";
@@ -604,14 +795,33 @@ async fn drive_loop(
         if !is_tool_call_iteration {
             // If the upstream stream didn't carry a `[DONE]` (transport
             // failure, abrupt EOF, mid-stream error chunk), do NOT synthesize
-            // one — that would mislead the client and produce a cached
-            // signature over an incomplete response. Drop the stream and let
-            // the spawn task surface an error.
+            // a clean completion: emit `encrypted_abort` under v4 and skip signing.
             if !iter_outcome.saw_done {
+                if ctx.stream_end_transform.is_some() {
+                    let _ = emit_v4_abort(
+                        ctx.tx,
+                        &mut hasher,
+                        ctx.stream_end_transform,
+                        last_meta,
+                        terminal_emitted,
+                        Some(502),
+                        "upstream_stream_incomplete",
+                    )
+                    .await;
+                }
                 terminated_by = "upstream_eof";
                 break;
             }
-            forward_done(ctx.tx, &mut hasher).await?;
+            forward_done(
+                ctx.tx,
+                &mut hasher,
+                ctx.stream_end_transform,
+                terminal_emitted,
+                chat_id.as_deref(),
+                model_echo.as_deref(),
+                created,
+            )
+            .await?;
             terminated_by = match iter_outcome.finish_reason.as_deref() {
                 Some(r) => match r {
                     "stop" => "model_stop",
@@ -806,6 +1016,9 @@ struct IterCtx<'a> {
     tx: &'a tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     hasher: &'a mut Sha256,
     chunk_transform: Option<&'a ChunkTransform>,
+    stream_end_transform: Option<&'a crate::encryption::StreamEndTransform>,
+    last_meta: &'a mut crate::encryption::StreamEndMetadata,
+    terminal_emitted: &'a mut bool,
     /// When set, rewrite each forwarded chunk's `id` to this value so the
     /// client sees one logical completion across loop iterations.
     rewrite_id_to: Option<&'a str>,
@@ -822,8 +1035,7 @@ struct IterOutcome {
     created: Option<i64>,
     finish_reason: Option<String>,
     tool_calls: Vec<Value>,
-    input_tokens: u64,
-    output_tokens: u64,
+    usage: IterUsage,
     /// True iff the upstream stream terminated with a `data: [DONE]` line.
     /// Drive_loop only forwards a downstream `[DONE]` and signs the response
     /// when this is true; an abrupt EOF or a transport error must NOT be
@@ -858,8 +1070,7 @@ async fn run_iteration(
         created: None,
         finish_reason: None,
         tool_calls: Vec::new(),
-        input_tokens: 0,
-        output_tokens: 0,
+        usage: IterUsage::default(),
         saw_done: false,
         client_disconnected: false,
         upstream_error: None,
@@ -880,12 +1091,15 @@ async fn run_iteration(
 
                         while let Some(nl) = byte_buf.iter().position(|b| *b == b'\n') {
                             let line_bytes: Vec<u8> = byte_buf.drain(..=nl).collect();
-                            // Skip if the line isn't valid UTF-8 — SSE lines
-                            // are required to be UTF-8 by spec; we don't try
-                            // to recover from malformed upstream data.
+                            // Abort on malformed UTF-8 instead of silently dropping
+                            // upstream events and signing an incomplete stream.
                             let Ok(line) = std::str::from_utf8(&line_bytes) else {
-                                warn!("agent loop: skipping non-UTF-8 SSE line");
-                                continue;
+                                warn!("agent loop: non-UTF-8 SSE line from upstream, aborting");
+                                return Err(AppError::UpstreamParsed {
+                                    status: StatusCode::BAD_GATEWAY,
+                                    message: "Malformed upstream SSE event".to_string(),
+                                    error_type: "upstream_stream_error".to_string(),
+                                });
                             };
                             let trimmed = line.trim_end_matches(['\n', '\r']);
                             let data = trimmed
@@ -904,12 +1118,25 @@ async fn run_iteration(
                                 let mut parsed: Value = match serde_json::from_str(data) {
                                     Ok(v) => v,
                                     Err(_) => {
-                                        warn!(error_kind = "invalid_upstream_sse_json", "agent loop: failed to parse upstream SSE line");
-                                        continue;
+                                        warn!(error_kind = "invalid_upstream_sse_json", "agent loop: failed to parse upstream SSE line, aborting");
+                                        return Err(AppError::UpstreamParsed {
+                                            status: StatusCode::BAD_GATEWAY,
+                                            message: "Malformed upstream SSE event".to_string(),
+                                            error_type: "upstream_stream_error".to_string(),
+                                        });
                                     }
                                 };
                                 ingest_chunk_metadata(&parsed, &mut outcome);
-                                ctx.usage.observe(outcome.input_tokens, outcome.output_tokens);
+                                if ctx.last_meta.id.is_none() && outcome.chat_id.is_some() {
+                                    ctx.last_meta.id = outcome.chat_id.clone();
+                                }
+                                if outcome.model.is_some() {
+                                    ctx.last_meta.model = outcome.model.clone();
+                                }
+                                if ctx.last_meta.created.is_none() && outcome.created.is_some() {
+                                    ctx.last_meta.created = outcome.created;
+                                }
+                                ctx.usage.observe(outcome.usage);
 
                                 // SGLang and friends emit top-level
                                 // `{"error": {...}}` chunks on aborts.
@@ -920,22 +1147,107 @@ async fn run_iteration(
                                 // input/request details (which under E2EE
                                 // is data we decrypted inside the CVM)
                                 // into it. Replace with a sanitized
-                                // synthetic error chunk and abort the
-                                // iteration.
-                                if outcome.upstream_error.is_some() {
-                                    emit_synthetic_error_chunk(
-                                        ctx.tx,
-                                        ctx.chunk_transform,
-                                        ctx.hasher,
-                                        outcome.chat_id.as_deref(),
-                                        outcome.model.as_deref(),
-                                        outcome.created,
-                                        "upstream emitted an error chunk; response was aborted",
-                                        "upstream_error",
-                                        None,
-                                    )
-                                    .await?;
+                                // synthetic error chunk (or v4 abort) and
+                                // abort the iteration.
+                                if let Some(ref err_val) = outcome.upstream_error {
+                                    if ctx.stream_end_transform.is_some() {
+                                        let code = err_val
+                                            .get("code")
+                                            .and_then(|v| v.as_u64())
+                                            .and_then(|c| u16::try_from(c).ok())
+                                            .or(Some(502));
+                                        let err_type = err_val
+                                            .get("type")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("upstream_error");
+                                        let _ = emit_v4_abort(
+                                            ctx.tx,
+                                            ctx.hasher,
+                                            ctx.stream_end_transform,
+                                            ctx.last_meta,
+                                            ctx.terminal_emitted,
+                                            code,
+                                            err_type,
+                                        )
+                                        .await;
+                                    } else {
+                                        emit_synthetic_error_chunk(
+                                            ctx.tx,
+                                            ctx.chunk_transform,
+                                            ctx.hasher,
+                                            outcome.chat_id.as_deref(),
+                                            outcome.model.as_deref(),
+                                            outcome.created,
+                                            "upstream emitted an error chunk; response was aborted",
+                                            "upstream_error",
+                                            None,
+                                        )
+                                        .await?;
+                                    }
                                     break 'outer;
+                                }
+
+                                // Emit cumulative token usage (including cached
+                                // and reasoning details) across search iterations
+                                // so gateway billing retains prior iterations'
+                                // totals instead of overwriting them.
+                                if ctx.usage.finished.has_any() {
+                                    if let Some(usage_obj) =
+                                        parsed.get_mut("usage").and_then(Value::as_object_mut)
+                                    {
+                                        let totals = ctx.usage.totals();
+                                        usage_obj.insert(
+                                            "prompt_tokens".to_string(),
+                                            totals.prompt_tokens.into(),
+                                        );
+                                        usage_obj.insert(
+                                            "completion_tokens".to_string(),
+                                            totals.completion_tokens.into(),
+                                        );
+                                        usage_obj.insert(
+                                            "total_tokens".to_string(),
+                                            totals
+                                                .prompt_tokens
+                                                .saturating_add(totals.completion_tokens)
+                                                .into(),
+                                        );
+                                        if totals.saw_cached {
+                                            let cached =
+                                                totals.cached_tokens.min(totals.prompt_tokens);
+                                            let details = usage_obj
+                                                .entry("prompt_tokens_details".to_string())
+                                                .or_insert_with(|| json!({}));
+                                            if !details.is_object() {
+                                                *details = json!({});
+                                            }
+                                            if let Some(map) = details.as_object_mut() {
+                                                map.insert(
+                                                    "cached_tokens".to_string(),
+                                                    cached.into(),
+                                                );
+                                            }
+                                        }
+                                        if totals.saw_reasoning {
+                                            let details = usage_obj
+                                                .entry("completion_tokens_details".to_string())
+                                                .or_insert_with(|| json!({}));
+                                            if !details.is_object() {
+                                                *details = json!({});
+                                            }
+                                            if let Some(map) = details.as_object_mut() {
+                                                map.insert(
+                                                    "reasoning_tokens".to_string(),
+                                                    totals.reasoning_tokens.into(),
+                                                );
+                                            }
+                                            if usage_obj.contains_key("reasoning_tokens") {
+                                                usage_obj.insert(
+                                                    "reasoning_tokens".to_string(),
+                                                    totals.reasoning_tokens.into(),
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
 
                                 if let Some(new_id) = ctx.rewrite_id_to {
@@ -968,6 +1280,10 @@ async fn run_iteration(
                                     break 'outer;
                                 }
                             } else if !trimmed.is_empty() {
+                                // Under E2EE v4, never pass arbitrary non-data lines verbatim.
+                                if ctx.stream_end_transform.is_some() {
+                                    continue;
+                                }
                                 // Non-data line (comment, event:, id:, retry:). Forward verbatim.
                                 let bytes = line_bytes.clone();
                                 ctx.hasher.update(&bytes);
@@ -1033,12 +1349,13 @@ async fn run_iteration(
 
 fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
     // SGLang and friends surface mid-stream aborts as a top-level
-    // `{"error": {...}}` chunk while otherwise emitting a well-formed SSE
-    // (including `[DONE]`). Capturing this lets the loop refuse to sign or
-    // forward `[DONE]` over an aborted generation.
+    // `{"error": ...}` or `{"object": "error", ...}` chunk while otherwise
+    // emitting a well-formed SSE (including `[DONE]`). Capturing this via the
+    // shared error predicate ensures the loop refuses to sign or forward a
+    // clean `[DONE]` over an aborted generation.
     if outcome.upstream_error.is_none() {
-        if let Some(err) = event.get("error").filter(|v| v.is_object()) {
-            outcome.upstream_error = Some(err.clone());
+        if let Some(err) = extract_json_error(event) {
+            outcome.upstream_error = Some(err);
         }
     }
 
@@ -1064,10 +1381,27 @@ fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
     // correct: each iteration is a separate upstream call with its own counts.
     if let Some(usage) = event.get("usage").filter(|v| v.is_object()) {
         if let Some(p) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
-            outcome.input_tokens = p;
+            outcome.usage.prompt_tokens = p;
         }
         if let Some(c) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-            outcome.output_tokens = c;
+            outcome.usage.completion_tokens = c;
+        }
+        if let Some(cached) = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            outcome.usage.cached_tokens = cached;
+            outcome.usage.saw_cached = true;
+        }
+        if let Some(reasoning) = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| usage.get("reasoning_tokens").and_then(|v| v.as_u64()))
+        {
+            outcome.usage.reasoning_tokens = reasoning;
+            outcome.usage.saw_reasoning = true;
         }
     }
 
@@ -1141,11 +1475,23 @@ async fn send_upstream(
     for (k, v) in tracing_ids.upstream_headers() {
         req = req.header(k, v);
     }
-    let response = req
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(e.into()))?;
+    let response = req.body(body).send().await.map_err(|e| {
+        if e.is_connect() {
+            AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "No inference backend is reachable".to_string(),
+                error_type: "upstream_unreachable".to_string(),
+            }
+        } else if e.is_timeout() {
+            AppError::UpstreamParsed {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "Upstream request timed out".to_string(),
+                error_type: "upstream_request_timeout".to_string(),
+            }
+        } else {
+            AppError::Internal(e.into())
+        }
+    })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -1291,10 +1637,60 @@ async fn emit_max_iterations_terminator(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn emit_v4_abort(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    hasher: &mut Sha256,
+    stream_end_transform: Option<&crate::encryption::StreamEndTransform>,
+    meta: &crate::encryption::StreamEndMetadata,
+    terminal_emitted: &mut bool,
+    status_code: Option<u16>,
+    error_type: &str,
+) -> Result<(), AppError> {
+    if *terminal_emitted {
+        return Ok(());
+    }
+    let Some(end_tx) = stream_end_transform else {
+        return Ok(());
+    };
+    let abort_val = end_tx.build_abort(meta, status_code, error_type)?;
+    let serialized = serde_json::to_string(&abort_val).map_err(|e| AppError::Internal(e.into()))?;
+    let bytes = format!("data: {serialized}\n\ndata: [DONE]\n\n").into_bytes();
+    hasher.update(&bytes);
+    *terminal_emitted = true;
+    let _ = tx.send(Ok(Bytes::from(bytes))).await;
+    Ok(())
+}
+
 async fn forward_done(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     hasher: &mut Sha256,
+    stream_end_transform: Option<&crate::encryption::StreamEndTransform>,
+    terminal_emitted: &mut bool,
+    chat_id: Option<&str>,
+    model: Option<&str>,
+    created: Option<i64>,
 ) -> Result<(), AppError> {
+    if *terminal_emitted {
+        return Ok(());
+    }
+    if let Some(end_fn) = stream_end_transform {
+        let meta = crate::encryption::StreamEndMetadata {
+            id: chat_id.map(str::to_string),
+            object: Some("chat.completion.chunk".to_string()),
+            created,
+            model: model.map(str::to_string),
+        };
+        let end_value = end_fn.build_end(&meta)?;
+        let serialized =
+            serde_json::to_string(&end_value).map_err(|e| AppError::Internal(e.into()))?;
+        let end_bytes = format!("data: {serialized}\n\n").into_bytes();
+        hasher.update(&end_bytes);
+        tx.send(Ok(Bytes::from(end_bytes)))
+            .await
+            .map_err(|_| AppError::Internal(anyhow::anyhow!("client disconnected")))?;
+    }
+    *terminal_emitted = true;
     let bytes: Bytes = Bytes::from_static(b"data: [DONE]\n\n");
     hasher.update(&bytes);
     tx.send(Ok(bytes))
@@ -1498,18 +1894,75 @@ mod tests {
     fn usage_tally_keeps_latest_cumulative_and_sums_calls() {
         let mut usage = UsageTally::default();
         // First call: cumulative counts on every chunk, latest wins.
-        usage.observe(10, 1);
-        usage.observe(10, 5);
-        assert_eq!(usage.totals(), (10, 5));
+        usage.observe(IterUsage {
+            prompt_tokens: 10,
+            completion_tokens: 1,
+            cached_tokens: 4,
+            reasoning_tokens: 0,
+            saw_cached: true,
+            saw_reasoning: false,
+        });
+        usage.observe(IterUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cached_tokens: 4,
+            reasoning_tokens: 2,
+            saw_cached: true,
+            saw_reasoning: true,
+        });
+        let t1 = usage.totals();
+        assert_eq!(
+            (
+                t1.prompt_tokens,
+                t1.completion_tokens,
+                t1.cached_tokens,
+                t1.reasoning_tokens
+            ),
+            (10, 5, 4, 2)
+        );
         usage.finish_iteration();
         // Second call interrupted part-way: its latest counts still count.
-        usage.observe(15, 2);
-        assert_eq!(usage.totals(), (25, 7));
+        usage.observe(IterUsage {
+            prompt_tokens: 15,
+            completion_tokens: 2,
+            cached_tokens: 8,
+            reasoning_tokens: 1,
+            saw_cached: true,
+            saw_reasoning: true,
+        });
+        let t2 = usage.totals();
+        assert_eq!(
+            (
+                t2.prompt_tokens,
+                t2.completion_tokens,
+                t2.cached_tokens,
+                t2.reasoning_tokens
+            ),
+            (25, 7, 12, 3)
+        );
         usage.finish_iteration();
-        assert_eq!(usage.totals(), (25, 7));
+        let t3 = usage.totals();
+        assert_eq!(
+            (
+                t3.prompt_tokens,
+                t3.completion_tokens,
+                t3.cached_tokens,
+                t3.reasoning_tokens
+            ),
+            (25, 7, 12, 3)
+        );
         // A call that observed nothing adds nothing.
         usage.finish_iteration();
-        assert_eq!(usage.totals(), (25, 7));
+        let t4 = usage.totals();
+        assert_eq!(
+            (
+                t4.prompt_tokens,
+                t4.completion_tokens,
+                t4.cached_tokens,
+                t4.reasoning_tokens
+            ),
+            (25, 7, 12, 3)
+        );
     }
 
     #[test]

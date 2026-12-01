@@ -3,11 +3,48 @@ use std::sync::Arc;
 use crate::error::AppError;
 use crate::signing::SigningPair;
 
+#[path = "encryption_v4.rs"]
+pub mod v4;
+
+pub use v4::{
+    E2eeReplayCache, StreamAbortFn, StreamEndFn, StreamEndMetadata, StreamEndTransform,
+    V4RerankOptions, V4Session,
+};
+
 /// One-shot transform applied to a full JSON response body.
 pub type ResponseTransform = Box<dyn FnOnce(&mut serde_json::Value) -> Result<(), AppError> + Send>;
 
 /// Reusable transform applied to each SSE chunk.
 pub type ChunkTransform = Arc<dyn Fn(&mut serde_json::Value) -> Result<(), AppError> + Send + Sync>;
+
+/// Validated encryption state produced after request decryption.
+/// Holds the v4 session (`Some` iff `ctx.version == 4`).
+#[derive(Debug, Clone)]
+pub struct ActiveEncryption {
+    pub ctx: EncryptionContext,
+    pub v4: Option<V4Session>,
+}
+
+impl ActiveEncryption {
+    /// True when E2EE v4 is active for this request.
+    pub fn is_v4(&self) -> bool {
+        self.v4.is_some()
+    }
+
+    /// Commit the v4 replay-cache reservation so retries cannot re-execute this nonce.
+    pub fn commit_replay(&self) {
+        if let Some(ref v4) = self.v4 {
+            v4.commit_replay();
+        }
+    }
+
+    /// Release the v4 replay-cache reservation on a guaranteed pre-execution failure.
+    pub fn release_replay(&self) {
+        if let Some(ref v4) = self.v4 {
+            v4.release_replay();
+        }
+    }
+}
 
 // ── Algorithm enum ──────────────────────────────────────────────────
 
@@ -24,17 +61,17 @@ pub struct EncryptionContext {
     pub algo: EncryptionAlgo,
     /// Raw client public key bytes.
     pub client_pub_key: Vec<u8>,
-    /// 1 = legacy NaCl box, 2 = HKDF AEAD, 3 = reply-key-bound requests.
+    /// 1 = legacy NaCl box, 2 = HKDF AEAD, 3 = reply-key-bound fields, 4 = whole-body envelope.
     pub version: u8,
     /// Selects extended field encryption in v1/v2 via `X-Encrypt-All-Fields`.
-    /// V3 always uses the extended field set through `all_fields()`.
+    /// V3/V4 always use the full protected set through `all_fields()`.
     pub encrypt_all_fields: bool,
 }
 
 impl EncryptionContext {
-    /// True when the extended field set applies: always in v3, opt-in in v1/v2.
+    /// True when the extended field set applies: always in v3/v4, opt-in in v1/v2.
     pub(crate) fn all_fields(&self) -> bool {
-        self.version == 3 || self.encrypt_all_fields
+        self.version >= 3 || self.encrypt_all_fields
     }
 
     /// Validate the reply key and normalize its protocol encoding.
@@ -89,6 +126,7 @@ fn e2ee_version_label(version: u8) -> &'static str {
         1 => "1",
         2 => "2",
         3 => "3",
+        4 => "4",
         _ => "other",
     }
 }
@@ -98,6 +136,27 @@ fn e2ee_algo_label(algo: EncryptionAlgo) -> &'static str {
         EncryptionAlgo::Ecdsa => "ecdsa",
         EncryptionAlgo::Ed25519 => "ed25519",
     }
+}
+
+/// Parse `X-Encryption-Version` using a single consistent rule across all header combinations.
+fn parse_encryption_version_header(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<u8>, AppError> {
+    let Some(value) = headers.get("x-encryption-version") else {
+        return Ok(None);
+    };
+    let version = value
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .and_then(|s| s.parse::<u8>().ok())
+        .ok_or_else(|| AppError::BadRequest("Invalid X-Encryption-Version".into()))?;
+    if !matches!(version, 1..=4) {
+        return Err(AppError::BadRequest(format!(
+            "Invalid X-Encryption-Version: {version}. Must be 1, 2, 3 or 4"
+        )));
+    }
+    Ok(Some(version))
 }
 
 /// Extract encryption context from request headers and enforce `min_version`.
@@ -114,9 +173,19 @@ pub fn extract_encryption_context_with_min_version(
         .get("x-client-pub-key")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let parsed_version = parse_encryption_version_header(headers)?;
 
     match (algo_hdr, key_hdr) {
-        (None, None) => Ok(None),
+        (None, None) => {
+            // Never fall back to plaintext when the caller explicitly asked for E2EE v4.
+            if parsed_version == Some(4) {
+                return Err(AppError::BadRequest(
+                    "X-Signing-Algo and X-Client-Pub-Key headers are required with X-Encryption-Version: 4"
+                        .to_string(),
+                ));
+            }
+            Ok(None)
+        }
         (Some(_), None) | (None, Some(_)) => Err(AppError::BadRequest(
             "Both X-Signing-Algo and X-Client-Pub-Key headers must be present together".to_string(),
         )),
@@ -156,20 +225,7 @@ pub fn extract_encryption_context_with_min_version(
                 }
             }
 
-            let version = match headers.get("x-encryption-version") {
-                None => 1,
-                Some(value) => value
-                    .to_str()
-                    .ok()
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .ok_or_else(|| AppError::BadRequest("Invalid X-Encryption-Version".into()))?,
-            };
-
-            if !matches!(version, 1..=3) {
-                return Err(AppError::BadRequest(format!(
-                    "Invalid X-Encryption-Version: {version}. Must be 1, 2 or 3"
-                )));
-            }
+            let version = parsed_version.unwrap_or(1);
 
             if version < min_version {
                 metrics::counter!(
@@ -184,7 +240,7 @@ pub fn extract_encryption_context_with_min_version(
                 )));
             }
 
-            let encrypt_all_fields = version == 3
+            let encrypt_all_fields = version >= 3
                 || headers
                     .get("x-encrypt-all-fields")
                     .and_then(|v| v.to_str().ok())
@@ -196,7 +252,7 @@ pub fn extract_encryption_context_with_min_version(
                 version,
                 encrypt_all_fields,
             };
-            if version == 3 {
+            if version >= 3 {
                 // Validate/canonicalize before inference, including empty requests.
                 context.client_pub_key = context.canonical_reply_key()?;
             } else if algo == EncryptionAlgo::Ed25519 {
@@ -331,6 +387,9 @@ mod nacl_v2 {
         let ephemeral_public = PublicKey::from(&ephemeral_secret);
 
         let shared_secret = ephemeral_secret.diffie_hellman(&recipient);
+        if !shared_secret.was_contributory() {
+            return Err("Non-contributory X25519 peer public key".to_string());
+        }
 
         let hkdf = Hkdf::<Sha256>::new(None, shared_secret.as_bytes());
         let mut symmetric_key = [0u8; 32];
@@ -369,6 +428,14 @@ mod nacl_v2 {
         secret_key_bytes: &[u8; 32],
         aad: &[u8],
     ) -> Result<Vec<u8>, String> {
+        decrypt_with_aad_and_shared_secret(data, secret_key_bytes, aad).map(|(pt, _)| pt)
+    }
+
+    pub fn decrypt_with_aad_and_shared_secret(
+        data: &[u8],
+        secret_key_bytes: &[u8; 32],
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 32]), String> {
         if data.len() < 32 + 24 + 16 {
             return Err("Ciphertext too short".to_string());
         }
@@ -381,13 +448,65 @@ mod nacl_v2 {
 
         let secret = StaticSecret::from(*secret_key_bytes);
         let shared_secret = secret.diffie_hellman(&ephemeral_pub);
+        if !shared_secret.was_contributory() {
+            return Err("Non-contributory X25519 peer public key".to_string());
+        }
+        let shared_bytes = *shared_secret.as_bytes();
 
-        let hkdf = Hkdf::<Sha256>::new(None, shared_secret.as_bytes());
+        let hkdf = Hkdf::<Sha256>::new(None, &shared_bytes);
         let mut symmetric_key = [0u8; 32];
         hkdf.expand(b"ed25519_encryption", &mut symmetric_key)
             .map_err(|e| format!("HKDF expand failed: {e}"))?;
 
         let cipher = XChaCha20Poly1305::new_from_slice(&symmetric_key)
+            .map_err(|e| format!("XChaCha20Poly1305 key init failed: {e}"))?;
+        let plaintext = cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|e| format!("Decrypt failed: {e}"))?;
+        Ok((plaintext, shared_bytes))
+    }
+
+    pub fn encrypt_symmetric(
+        plaintext: &[u8],
+        key: &[u8; 32],
+        response_salt: &[u8; 16],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let cipher = XChaCha20Poly1305::new_from_slice(key)
+            .map_err(|e| format!("XChaCha20Poly1305 key init failed: {e}"))?;
+        let nonce = chacha20poly1305::XNonce::generate();
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|e| format!("XChaCha20Poly1305 encrypt failed: {e}"))?;
+        let mut out = Vec::with_capacity(16 + 24 + ciphertext.len());
+        out.extend_from_slice(response_salt);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn decrypt_symmetric(data: &[u8], key: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>, String> {
+        if data.len() < 16 + 24 + 16 {
+            return Err("Ciphertext too short".to_string());
+        }
+        let nonce: &chacha20poly1305::XNonce = data[16..40]
+            .try_into()
+            .expect("nonce slice is exactly 24 bytes");
+        let ciphertext = &data[40..];
+        let cipher = XChaCha20Poly1305::new_from_slice(key)
             .map_err(|e| format!("XChaCha20Poly1305 key init failed: {e}"))?;
         cipher
             .decrypt(
@@ -471,6 +590,14 @@ mod ecies {
         secret_key: &k256::ecdsa::SigningKey,
         aad: &[u8],
     ) -> Result<Vec<u8>, String> {
+        decrypt_with_aad_and_shared_secret(data, secret_key, aad).map(|(pt, _)| pt)
+    }
+
+    pub fn decrypt_with_aad_and_shared_secret(
+        data: &[u8],
+        secret_key: &k256::ecdsa::SigningKey,
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 32]), String> {
         if data.len() < 65 + 12 + 16 {
             return Err("ECIES ciphertext too short".to_string());
         }
@@ -485,14 +612,64 @@ mod ecies {
         // Perform ECDH using the server's secret key
         let shared_secret =
             k256::ecdh::diffie_hellman(secret_key.as_nonzero_scalar(), ephemeral_pub.as_affine());
+        let mut shared_bytes = [0u8; 32];
+        shared_bytes.copy_from_slice(shared_secret.raw_secret_bytes());
 
-        let hkdf = Hkdf::<Sha256>::new(None, shared_secret.raw_secret_bytes());
+        let hkdf = Hkdf::<Sha256>::new(None, &shared_bytes);
         let mut aes_key = [0u8; 32];
         hkdf.expand(b"ecdsa_encryption", &mut aes_key)
             .map_err(|e| format!("HKDF expand failed: {e}"))?;
 
         let cipher =
             Aes256Gcm::new_from_slice(&aes_key).map_err(|e| format!("AES key init failed: {e}"))?;
+        let plaintext = cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|e| format!("AES-GCM decrypt failed: {e}"))?;
+        Ok((plaintext, shared_bytes))
+    }
+
+    pub fn encrypt_symmetric(
+        plaintext: &[u8],
+        key: &[u8; 32],
+        response_salt: &[u8; 16],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let cipher =
+            Aes256Gcm::new_from_slice(key).map_err(|e| format!("AES key init failed: {e}"))?;
+        let nonce = Nonce::<Aes256Gcm>::generate();
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|e| format!("AES-GCM encrypt failed: {e}"))?;
+        let mut out = Vec::with_capacity(16 + 12 + ciphertext.len());
+        out.extend_from_slice(response_salt);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn decrypt_symmetric(data: &[u8], key: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>, String> {
+        if data.len() < 16 + 12 + 16 {
+            return Err("ECIES ciphertext too short".to_string());
+        }
+        let nonce: &Nonce<Aes256Gcm> = data[16..28]
+            .try_into()
+            .expect("nonce slice is exactly 12 bytes");
+        let ciphertext = &data[28..];
+        let cipher =
+            Aes256Gcm::new_from_slice(key).map_err(|e| format!("AES key init failed: {e}"))?;
         cipher
             .decrypt(
                 nonce,
@@ -634,7 +811,7 @@ pub fn decrypt_request_fields(
     signing: &SigningPair,
 ) -> Result<(), AppError> {
     if ctx.version == 3 && matches!(endpoint, Endpoint::ChatCompletions | Endpoint::Completions) {
-        validate_completion_metadata_options(value)?;
+        validate_completion_metadata_options(value, ctx.version)?;
     }
     match endpoint {
         Endpoint::ChatCompletions => {
@@ -833,13 +1010,16 @@ fn encrypt_completion_logprobs(
 }
 
 /// These engine options return text or token IDs outside the encrypted fields.
-fn validate_completion_metadata_options(value: &serde_json::Value) -> Result<(), AppError> {
+fn validate_completion_metadata_options(
+    value: &serde_json::Value,
+    version: u8,
+) -> Result<(), AppError> {
     for field in ["return_token_ids", "return_prompt_text", "prompt_logprobs"] {
         if let Some(option) = value.get(field).filter(|v| !v.is_null()) {
             // Zero prompt logprobs still includes the prompt's sampled tokens.
             if field == "prompt_logprobs" || option.as_bool() != Some(false) {
                 return Err(AppError::BadRequest(format!(
-                    "{field} is not supported with X-Encryption-Version: 3"
+                    "{field} is not supported with X-Encryption-Version: {version}"
                 )));
             }
         }
@@ -1448,6 +1628,56 @@ fn encrypt_field(
         }
     }
     Ok(())
+}
+
+/// Decrypt a request body in-place (dispatching v4 whole-body envelope or v1-v3 field decryption)
+/// and return the [`ActiveEncryption`] state needed for response encryption.
+pub fn decrypt_request(
+    value: &mut serde_json::Value,
+    endpoint: Endpoint,
+    ctx: EncryptionContext,
+    signing: &SigningPair,
+    replay_cache: &E2eeReplayCache,
+) -> Result<ActiveEncryption, AppError> {
+    if ctx.version == 4 {
+        let session = v4::decrypt_request_envelope(value, endpoint, &ctx, signing, replay_cache)?;
+        Ok(ActiveEncryption {
+            ctx,
+            v4: Some(session),
+        })
+    } else {
+        decrypt_request_fields(value, endpoint, &ctx, signing)?;
+        Ok(ActiveEncryption { ctx, v4: None })
+    }
+}
+
+/// Build a response transform closure from a decrypted [`ActiveEncryption`].
+pub fn make_active_response_transform(
+    endpoint: Endpoint,
+    active: ActiveEncryption,
+    signing: Arc<SigningPair>,
+) -> ResponseTransform {
+    if let Some(session) = active.v4 {
+        v4::make_response_transform(endpoint, active.ctx, session)
+    } else {
+        make_response_transform(endpoint, active.ctx, signing)
+    }
+}
+
+/// Build streaming transforms from a decrypted [`ActiveEncryption`].
+/// Returns `(chunk_transform, Some(stream_end_transform))` for v4 and
+/// `(chunk_transform, None)` for v1-v3.
+pub fn make_active_stream_transforms(
+    endpoint: Endpoint,
+    active: ActiveEncryption,
+    signing: Arc<SigningPair>,
+) -> (ChunkTransform, Option<StreamEndTransform>) {
+    if let Some(session) = active.v4 {
+        let (chunk_tx, end_tx) = v4::make_stream_transforms(endpoint, active.ctx, session);
+        (chunk_tx, Some(end_tx))
+    } else {
+        (make_chunk_transform(endpoint, active.ctx, signing), None)
+    }
 }
 
 /// Build a response transform closure for `ProxyOpts`.

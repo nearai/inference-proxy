@@ -273,7 +273,7 @@ fn v3_encrypts_json_and_stream_fields_regardless_of_flag() {
 #[test]
 fn malformed_version_does_not_select_legacy() {
     let vector = vectors().remove(0);
-    for version in ["invalid", "", "4"] {
+    for version in ["invalid", "", "5"] {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-signing-algo", "ecdsa".parse().unwrap());
         headers.insert(

@@ -1423,6 +1423,7 @@ pub fn app_state(process: Process<'_>) -> anyhow::Result<AppState> {
     );
     Ok(AppState {
         api_key_cache: Default::default(),
+        e2ee_replay_cache: Arc::new(crate::encryption::E2eeReplayCache::new()),
         rerank_limiter: Arc::new(crate::rerank_limit::RerankLimiter::new(
             config.rerank_limits,
         )),

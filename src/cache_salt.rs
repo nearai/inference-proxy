@@ -40,6 +40,10 @@ const MAX_TRUSTED_CACHE_SALT_BYTES: usize = 256;
 /// caller to a fresh namespace.
 const DOMAIN: &[u8] = b"nearai.inference-proxy.direct-cache-salt.v1";
 
+/// Domain separation for combining a trusted gateway namespace header with an
+/// E2EE v4 inner client `cache_salt` that the gateway could not inspect.
+const GATEWAY_V4_DOMAIN: &[u8] = b"nearai.inference-proxy.gateway-v4-cache-salt.v1";
+
 /// Tags for the client's own value, so absent, a string and any other JSON
 /// value never hash alike.
 const CLIENT_ABSENT: u8 = 0;
@@ -60,6 +64,27 @@ pub fn apply(
     headers: &HeaderMap,
     auth: &RequireAuth,
 ) -> Result<(), AppError> {
+    apply_with_mode(request_json, headers, auth, false)
+}
+
+/// Variant for E2EE v4 requests: when a trusted gateway supplies
+/// `X-NearAI-Cache-Salt` and the decrypted inner body also carries a client
+/// `cache_salt`, combine them deterministically inside the TEE so client cache
+/// partitions within the organization are preserved without cross-org leaks.
+pub fn apply_for_e2ee_v4(
+    request_json: &mut Value,
+    headers: &HeaderMap,
+    auth: &RequireAuth,
+) -> Result<(), AppError> {
+    apply_with_mode(request_json, headers, auth, true)
+}
+
+fn apply_with_mode(
+    request_json: &mut Value,
+    headers: &HeaderMap,
+    auth: &RequireAuth,
+    combine_trusted_with_inner: bool,
+) -> Result<(), AppError> {
     // Pass through only when both trust signals agree; anything else is
     // treated as a direct caller.
     if auth.request_source.auth_path == AuthPath::TrustedConfigToken && auth.cloud_api_key.is_none()
@@ -77,10 +102,15 @@ pub fn apply(
                     AppError::BadRequest("Invalid X-NearAI-Cache-Salt header".to_string())
                 })?;
             if let Some(body) = request_json.as_object_mut() {
-                body.insert(
-                    CACHE_SALT_FIELD.to_string(),
-                    Value::String(salt.to_string()),
-                );
+                let effective = if combine_trusted_with_inner {
+                    match body.get(CACHE_SALT_FIELD) {
+                        None | Some(Value::Null) => salt.to_string(),
+                        Some(client) => gateway_v4_cache_salt(salt, client),
+                    }
+                } else {
+                    salt.to_string()
+                };
+                body.insert(CACHE_SALT_FIELD.to_string(), Value::String(effective));
             }
         }
         return Ok(());
@@ -97,6 +127,24 @@ pub fn apply(
     let salt = direct_cache_salt(org, workspace, body.get(CACHE_SALT_FIELD));
     body.insert(CACHE_SALT_FIELD.to_string(), Value::String(salt));
     Ok(())
+}
+
+fn gateway_v4_cache_salt(gateway_salt: &str, client: &Value) -> String {
+    let mut hasher = Sha256::new();
+    write_field(&mut hasher, GATEWAY_V4_DOMAIN);
+    write_field(&mut hasher, gateway_salt.as_bytes());
+    match client {
+        Value::Null => hasher.update([CLIENT_ABSENT]),
+        Value::String(s) => {
+            hasher.update([CLIENT_STRING]);
+            write_field(&mut hasher, s.as_bytes());
+        }
+        other => {
+            hasher.update([CLIENT_OTHER_JSON]);
+            write_field(&mut hasher, other.to_string().as_bytes());
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// Hex SHA-256 over the domain, the organization, the workspace and the

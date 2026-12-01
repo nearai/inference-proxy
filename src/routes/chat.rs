@@ -73,46 +73,12 @@ async fn serve(
     let request_body = read_body_with_limit(body, state.config.max_request_size).await?;
 
     let mut request_json = proxy::parse_json_object(&request_body)?;
-    // Strip client-supplied engine request id fields after hashing the wire body
-    // so the backend always assigns its own id, even when a gateway forwards
-    // raw client bytes verbatim.
-    proxy::strip_client_request_ids(&mut request_json);
 
     // The model this request is served as: the process's one model, or, in
     // gateway list mode, the entry the body's `model` names (404 otherwise).
     // After authentication, before anything model-specific.
     let model = crate::model_list::model_for(&state, &request_json)?;
     *counted_as = ModelRequest::of(model.label, ROUTE_CHAT_COMPLETIONS);
-
-    // Strip empty tool_calls (vLLM bug workaround)
-    strip_empty_tool_calls(&mut request_json);
-
-    // Engine `priority`: the proxy decides it (trusted callers may set it via
-    // header; any client value is discarded). Before any branch so the agent
-    // loop inherits it.
-    crate::priority::apply_priority(
-        &mut request_json,
-        &headers,
-        auth.cloud_api_key.is_none(),
-        state.config.priority_lower_first,
-    );
-    // Engine prompt-cache namespace: set by the proxy for an `sk-` caller
-    // (bound to its organization and workspace), or from `X-NearAI-Cache-Salt`
-    // for a trusted gateway forwarding raw client bytes. Before any branch so
-    // the agent loop inherits it.
-    crate::cache_salt::apply(&mut request_json, &headers, &auth)?;
-    // Gateway mode: an aggregator's `reasoning` object becomes the engine's
-    // `reasoning_effort` switch (`enabled: false` -> `none`), otherwise the
-    // model keeps thinking and the caller pays for it.
-    if model.trusted_by_backends {
-        crate::reasoning::apply_reasoning_switch(&mut request_json, model.reasoning_off_effort);
-        // List mode: the efforts this model's engine refuses become the ones
-        // configured for it (`reasoning_effort_map`), on what the switch left.
-        // A model with a map always has a backend token (`model_list`).
-        if let Some(map) = model.reasoning_effort_map {
-            crate::reasoning::apply_effort_map(&mut request_json, map, model.label);
-        }
-    }
 
     // Extract encryption context from headers and enforce configured floor.
     let enc_ctx = encryption::extract_encryption_context_with_min_version(
@@ -128,20 +94,113 @@ async fn serve(
     // Reject legacy field-level E2EE (v1-v3) combined with server-side
     // web_context_search before decrypting any fields, since legacy E2EE does
     // not authenticate the tools array against the client's prompt.
-    if enc_ctx.is_some() && agent_loop::is_web_context_search_request(&request_json) {
+    if enc_ctx.as_ref().is_some_and(|c| c.version < 4)
+        && agent_loop::is_web_context_search_request(&request_json)
+    {
         return Err(AppError::BadRequest(
             "web_context_search is not supported with legacy E2EE (v1-v3)".to_string(),
         ));
     }
 
-    // Decrypt request fields if encryption is active
-    if let Some(ref ctx) = enc_ctx {
-        encryption::decrypt_request_fields(
+    // Decrypt request payload before mutating proxy-controlled fields so v4
+    // outer allowlist validation sees the raw outer envelope and post-decrypt
+    // sanitization covers the decrypted inner JSON.
+    let active_enc = match enc_ctx {
+        Some(ctx) => Some(encryption::decrypt_request(
             &mut request_json,
             Endpoint::ChatCompletions,
             ctx,
             &state.signing,
-        )?;
+            &state.e2ee_replay_cache,
+        )?),
+        None => None,
+    };
+
+    let replay_enc = active_enc.clone();
+    let is_v4 = active_enc
+        .as_ref()
+        .is_some_and(encryption::ActiveEncryption::is_v4);
+    let result = chat_completions_post_decrypt(
+        state.clone(),
+        auth,
+        tracing_ids,
+        request_start,
+        headers,
+        request_json,
+        model,
+        request_hash,
+        active_enc,
+        counted_as,
+    )
+    .await;
+    match result {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            if let Some(ref enc) = replay_enc {
+                if err.is_guaranteed_pre_execution_failure() {
+                    enc.release_replay();
+                } else {
+                    enc.commit_replay();
+                }
+            }
+            Err(err.for_encrypted_v4_post_decrypt(is_v4))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_completions_post_decrypt(
+    state: AppState,
+    auth: RequireAuth,
+    tracing_ids: TracingIds,
+    request_start: Option<Extension<RequestStart>>,
+    headers: HeaderMap,
+    mut request_json: serde_json::Value,
+    model: crate::model_list::ModelView<'_>,
+    request_hash: String,
+    active_enc: Option<encryption::ActiveEncryption>,
+    counted_as: &mut Option<ModelRequest>,
+) -> Result<Response, AppError> {
+    let is_v4 = active_enc
+        .as_ref()
+        .is_some_and(encryption::ActiveEncryption::is_v4);
+
+    // Strip client-supplied engine request id fields after hashing the wire body
+    // and decrypting v4 envelopes so the backend always assigns its own id.
+    proxy::strip_client_request_ids(&mut request_json);
+
+    // Strip empty tool_calls (vLLM bug workaround)
+    strip_empty_tool_calls(&mut request_json);
+
+    // Engine `priority`: the proxy decides it (trusted callers may set it via
+    // header; any client value is discarded). Before any branch so the agent
+    // loop inherits it.
+    crate::priority::apply_priority(
+        &mut request_json,
+        &headers,
+        auth.cloud_api_key.is_none(),
+        state.config.priority_lower_first,
+    );
+    // Engine prompt-cache namespace: set by the proxy for an `sk-` caller
+    // (bound to its organization and workspace), or from `X-NearAI-Cache-Salt`
+    // for a trusted gateway forwarding raw client bytes. For E2EE v4, combine
+    // the trusted namespace header with any decrypted inner client `cache_salt`.
+    if is_v4 {
+        crate::cache_salt::apply_for_e2ee_v4(&mut request_json, &headers, &auth)?;
+    } else {
+        crate::cache_salt::apply(&mut request_json, &headers, &auth)?;
+    }
+    // Gateway mode: an aggregator's `reasoning` object becomes the engine's
+    // `reasoning_effort` switch (`enabled: false` -> `none`), otherwise the
+    // model keeps thinking and the caller pays for it.
+    if model.trusted_by_backends {
+        crate::reasoning::apply_reasoning_switch(&mut request_json, model.reasoning_off_effort);
+        // List mode: the efforts this model's engine refuses become the ones
+        // configured for it (`reasoning_effort_map`), on what the switch left.
+        // A model with a map always has a backend token (`model_list`).
+        if let Some(map) = model.reasoning_effort_map {
+            crate::reasoning::apply_effort_map(&mut request_json, map, model.label);
+        }
     }
     // The model and adapter checks, on the body as it will be forwarded: the
     // decrypted fields are in it now.
@@ -255,7 +314,7 @@ async fn serve(
     // configured on this CVM. Anything that doesn't match falls through to
     // the existing pass-through path below, byte-for-byte identical.
     if agent_loop::is_web_context_search_request(&request_json) {
-        if enc_ctx.is_some() {
+        if active_enc.as_ref().is_some_and(|enc| enc.ctx.version < 4) {
             return Err(AppError::BadRequest(
                 "web_context_search is not supported with legacy E2EE (v1-v3)".to_string(),
             ));
@@ -264,6 +323,15 @@ async fn serve(
             return Err(AppError::BadRequest(
                 "web_context_search requires stream:true".to_string(),
             ));
+        }
+        match request_json.get("n") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) if v.as_u64() == Some(1) => {}
+            Some(_) => {
+                return Err(AppError::BadRequest(
+                    "web_context_search only supports n = 1".to_string(),
+                ));
+            }
         }
         let count =
             agent_loop::web_context_search_count(&request_json).map_err(AppError::BadRequest)?;
@@ -285,13 +353,23 @@ async fn serve(
             },
         )?;
 
+        let agent_replay_enc = active_enc.clone();
+        let stream_transforms = active_enc.map(|enc| {
+            encryption::make_active_stream_transforms(
+                Endpoint::ChatCompletions,
+                enc,
+                state.signing.clone(),
+            )
+        });
+
         return agent_loop::run_chat_completion(
             state,
             auth,
             tracing_ids,
             request_hash,
             request_json,
-            None,
+            stream_transforms,
+            agent_replay_enc,
             count,
         )
         .await;
@@ -331,22 +409,20 @@ async fn serve(
         serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
 
     // Build encryption transforms if active
-    let (response_transform, chunk_transform) = if let Some(ctx) = enc_ctx {
+    let proxy_replay_enc = active_enc.clone();
+    let (response_transform, chunk_transform, stream_end_transform) = if let Some(enc) = active_enc
+    {
         let signing = state.signing.clone();
-        (
-            Some(encryption::make_response_transform(
-                Endpoint::ChatCompletions,
-                ctx.clone(),
-                signing.clone(),
-            )),
-            Some(encryption::make_chunk_transform(
-                Endpoint::ChatCompletions,
-                ctx,
-                signing,
-            )),
-        )
+        let response_tx = encryption::make_active_response_transform(
+            Endpoint::ChatCompletions,
+            enc.clone(),
+            signing.clone(),
+        );
+        let (chunk_tx, end_tx) =
+            encryption::make_active_stream_transforms(Endpoint::ChatCompletions, enc, signing);
+        (Some(response_tx), Some(chunk_tx), end_tx)
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     // Placement hint from cloud-api: honoured under the same trust predicate
@@ -381,6 +457,8 @@ async fn serve(
         request_hash: Some(request_hash),
         response_transform,
         chunk_transform,
+        stream_end_transform,
+        replay_enc: proxy_replay_enc,
         backend_guard: Some(placed.backend_guard),
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
         sse_keepalive_secs: state.config.sse_keepalive_secs,

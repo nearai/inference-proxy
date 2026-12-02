@@ -47,6 +47,15 @@ fn build_http_client(
     config: &config::Config,
     default_headers: Option<reqwest::header::HeaderMap>,
 ) -> reqwest::Result<reqwest::Client> {
+    http_client_builder(config, default_headers).build()
+}
+
+/// `build_http_client` before it is built, for a client that needs more than
+/// the process's settings.
+fn http_client_builder(
+    config: &config::Config,
+    default_headers: Option<reqwest::header::HeaderMap>,
+) -> reqwest::ClientBuilder {
     let mut http_builder = reqwest::Client::builder()
         .dns_resolver(Arc::new(Ipv4OnlyResolver))
         .pool_max_idle_per_host(config.max_keepalive)
@@ -59,7 +68,7 @@ fn build_http_client(
     if let Some(headers) = default_headers {
         http_builder = http_builder.default_headers(headers);
     }
-    http_builder.build()
+    http_builder
 }
 
 #[tokio::main]
@@ -164,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
             http_client: build_http_client(&config, None)?,
             metrics_handle: metrics_middleware::setup_metrics_recorder(),
             backend_client: &|headers| Ok(build_http_client(&config, Some(headers))?),
+            client_builder: &|headers| http_client_builder(&config, Some(headers)),
         })?;
         if fell_back {
             usage_report::record_fallback_to_http();
@@ -465,6 +475,7 @@ async fn serve(state: AppState, listen_addr: &str, listen_port: u16) -> anyhow::
     // The routes for this state behind the rate limiter, the request id and
     // the HTTP metrics.
     let usage_report_delivery = state.usage_report_delivery.clone();
+    let models = state.models.clone();
     let app = routes::build_app(state);
 
     // Bind and serve
@@ -479,6 +490,11 @@ async fn serve(state: AppState, listen_addr: &str, listen_port: u16) -> anyhow::
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    // A decision batch outlives a caller that left, up to its own timeout.
+    if let Some(decide_batch) = models.as_ref().and_then(|models| models.decide_batch()) {
+        decide_batch.idle().await;
+    }
 
     // The server has stopped: every open request has ended, however long
     // that took. Only now do the usage reports still pending get their time

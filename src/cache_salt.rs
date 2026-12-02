@@ -5,8 +5,10 @@
 //! trusted party, never by the client:
 //!
 //! - A caller authenticated with the proxy's own config token (`TOKEN`) is a
-//!   trusted gateway that sets its own value. Its body is left exactly as it
-//!   arrived: no field is added, removed or rewritten.
+//!   trusted gateway that sets its own value. When it sends the
+//!   `X-NearAI-Cache-Salt` header (for verbatim request-body forwarding), the
+//!   proxy writes that value into `cache_salt` after hashing the wire body;
+//!   otherwise the body is left as it arrived for backward compatibility.
 //! - A caller authenticated with a Cloud API key (`sk-`) always gets a
 //!   `cache_salt` set by the proxy, whether or not it sent one. The value is a
 //!   SHA-256 digest over a fixed domain string, the authenticated organization
@@ -17,6 +19,7 @@
 //! Nothing here is logged or recorded as a metric: neither the identity, nor
 //! the client value, nor the digest.
 
+use axum::http::HeaderMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -25,6 +28,13 @@ use crate::error::AppError;
 
 /// Body field the engine reads.
 pub const CACHE_SALT_FIELD: &str = "cache_salt";
+
+/// Header a trusted gateway may use to pass `cache_salt` without mutating the
+/// client's JSON request body before signing.
+pub const CACHE_SALT_HEADER: &str = "x-nearai-cache-salt";
+
+/// Maximum accepted length of a trusted `X-NearAI-Cache-Salt` header value.
+const MAX_TRUSTED_CACHE_SALT_BYTES: usize = 256;
 
 /// Domain separation for the digest. Bump the version to move every direct
 /// caller to a fresh namespace.
@@ -38,15 +48,41 @@ const CLIENT_OTHER_JSON: u8 = 2;
 
 /// Set `cache_salt` on a chat/completions body according to who sent it.
 ///
-/// Trusted config-token callers: no-op. Cloud API key callers: the field is
-/// overwritten with [`direct_cache_salt`]. A key without an organization or a
-/// workspace is refused with [`AppError::BillingUnavailable`], as for usage
-/// accounting; the proxy never falls back to a shared namespace.
-pub fn apply(request_json: &mut Value, auth: &RequireAuth) -> Result<(), AppError> {
+/// Trusted config-token callers: if `X-NearAI-Cache-Salt` is present, its
+/// validated value overwrites `cache_salt` in the body (so gateways can forward
+/// unmodified client wire bytes for signing); otherwise the body is untouched.
+/// Cloud API key callers: ignore the header and overwrite `cache_salt` with
+/// [`direct_cache_salt`]. A key without an organization or a workspace is
+/// refused with [`AppError::BillingUnavailable`], as for usage accounting; the
+/// proxy never falls back to a shared namespace.
+pub fn apply(
+    request_json: &mut Value,
+    headers: &HeaderMap,
+    auth: &RequireAuth,
+) -> Result<(), AppError> {
     // Pass through only when both trust signals agree; anything else is
     // treated as a direct caller.
     if auth.request_source.auth_path == AuthPath::TrustedConfigToken && auth.cloud_api_key.is_none()
     {
+        if let Some(raw) = headers.get(CACHE_SALT_HEADER) {
+            let salt = raw
+                .to_str()
+                .ok()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= MAX_TRUSTED_CACHE_SALT_BYTES
+                        && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                })
+                .ok_or_else(|| {
+                    AppError::BadRequest("Invalid X-NearAI-Cache-Salt header".to_string())
+                })?;
+            if let Some(body) = request_json.as_object_mut() {
+                body.insert(
+                    CACHE_SALT_FIELD.to_string(),
+                    Value::String(salt.to_string()),
+                );
+            }
+        }
         return Ok(());
     }
     let (Some(org), Some(workspace)) = (
@@ -131,8 +167,12 @@ mod tests {
     }
 
     fn applied(body: Value, auth: &RequireAuth) -> Value {
+        applied_with_headers(body, &HeaderMap::new(), auth)
+    }
+
+    fn applied_with_headers(body: Value, headers: &HeaderMap, auth: &RequireAuth) -> Value {
         let mut body = body;
-        apply(&mut body, auth).unwrap();
+        apply(&mut body, headers, auth).unwrap();
         body
     }
 
@@ -228,14 +268,14 @@ mod tests {
         ] {
             let mut body = json!({"cache_salt": "mine"});
             assert!(matches!(
-                apply(&mut body, &auth),
+                apply(&mut body, &HeaderMap::new(), &auth),
                 Err(AppError::BillingUnavailable)
             ));
         }
     }
 
     #[test]
-    fn trusted_caller_body_is_untouched() {
+    fn trusted_caller_body_is_untouched_without_header() {
         for body in [
             json!({"model": "m", "cache_salt": "gateway-derived"}),
             json!({"model": "m"}),
@@ -246,13 +286,56 @@ mod tests {
     }
 
     #[test]
+    fn trusted_caller_header_overwrites_body_cache_salt() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_SALT_HEADER, "gateway-salt-123".parse().unwrap());
+        for body in [
+            json!({"model": "m", "cache_salt": "client-supplied"}),
+            json!({"model": "m"}),
+            json!({"model": "m", "cache_salt": null}),
+        ] {
+            let out = applied_with_headers(body, &headers, &trusted());
+            assert_eq!(out[CACHE_SALT_FIELD], "gateway-salt-123");
+            assert_eq!(out["model"], "m");
+        }
+    }
+
+    #[test]
+    fn trusted_caller_invalid_cache_salt_header_is_rejected() {
+        for bad in ["", "   ", "has space", &"a".repeat(257)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CACHE_SALT_HEADER, bad.parse().unwrap());
+            let mut body = json!({"model": "m", "cache_salt": "client"});
+            assert!(
+                matches!(
+                    apply(&mut body, &headers, &trusted()),
+                    Err(AppError::BadRequest(_))
+                ),
+                "invalid cache_salt header {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_caller_ignores_cache_salt_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_SALT_HEADER, "spoofed-salt".parse().unwrap());
+        let auth = direct(Some("org-a"), Some("ws-a"));
+        let out = applied_with_headers(json!({"model": "m"}), &headers, &auth);
+        assert_eq!(
+            out[CACHE_SALT_FIELD],
+            direct_cache_salt("org-a", "ws-a", None)
+        );
+    }
+
+    #[test]
     fn mixed_trust_signals_are_treated_as_direct() {
         // A config-token path that somehow carries an API key is not trusted.
         let mut auth = trusted();
         auth.cloud_api_key = Some("sk-test-synthetic".to_string());
         let mut body = json!({"cache_salt": "mine"});
         assert!(matches!(
-            apply(&mut body, &auth),
+            apply(&mut body, &HeaderMap::new(), &auth),
             Err(AppError::BillingUnavailable)
         ));
         auth.org_id = Some("org-a".to_string());
@@ -267,7 +350,7 @@ mod tests {
     #[test]
     fn non_object_body_is_left_alone() {
         let mut body = json!([1, 2]);
-        apply(&mut body, &direct(Some("o"), Some("w"))).unwrap();
+        apply(&mut body, &HeaderMap::new(), &direct(Some("o"), Some("w"))).unwrap();
         assert_eq!(body, json!([1, 2]));
     }
 }

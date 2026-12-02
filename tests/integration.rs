@@ -41,6 +41,8 @@ struct TestAppOptions {
     /// OHTTP relay on, looping back to `listen_port`.
     ohttp: bool,
     listen_port: u16,
+    /// `VLLM_PROXY_MIN_E2EE_VERSION`.
+    min_e2ee_version: u8,
 }
 
 impl Default for TestAppOptions {
@@ -65,6 +67,7 @@ impl Default for TestAppOptions {
             token_labels: Vec::new(),
             ohttp: false,
             listen_port: 8000,
+            min_e2ee_version: 1,
         }
     }
 }
@@ -310,6 +313,7 @@ fn build_test_app_inner_with_pool(
         web_context_search_url: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: options.min_e2ee_version,
     };
 
     // Use fixed keys for deterministic tests
@@ -2259,7 +2263,7 @@ async fn test_x_request_hash_invalid_or_same_as_body_uses_body_hash() {
 }
 
 #[tokio::test]
-async fn test_x_request_hash_honored_when_differs_from_wire_body() {
+async fn test_x_request_hash_is_ignored_even_for_trusted_caller() {
     use sha2::{Digest, Sha256};
 
     let mock_server = MockServer::start().await;
@@ -2275,19 +2279,18 @@ async fn test_x_request_hash_honored_when_differs_from_wire_body() {
 
     let app = build_test_app(&mock_server.uri());
 
-    // Wire body at proxy (e.g. gateway re-serialized JSON)
+    // Wire body received by proxy
     let wire_body = serde_json::json!({"messages": [], "stream": false});
     let wire_bytes = serde_json::to_vec(&wire_body).unwrap();
-    let _wire_hash = hex::encode(Sha256::digest(&wire_bytes));
+    let wire_hash = hex::encode(Sha256::digest(&wire_bytes));
 
-    // Header carries original client body hash (64 hex) — cloud-api pattern
-    let original_client_body = serde_json::json!({"messages": []});
-    let original_bytes = serde_json::to_vec(&original_client_body).unwrap();
-    let header_hash = hex::encode(Sha256::digest(&original_bytes));
+    // Caller supplies a different X-Request-Hash header; proxy must ignore it.
+    let other_body = serde_json::json!({"messages": []});
+    let other_bytes = serde_json::to_vec(&other_body).unwrap();
+    let header_hash = hex::encode(Sha256::digest(&other_bytes));
 
     assert_ne!(
-        hex::encode(Sha256::digest(&wire_bytes)),
-        header_hash,
+        wire_hash, header_hash,
         "test setup: wire body hash must differ from header hash"
     );
 
@@ -2307,6 +2310,13 @@ async fn test_x_request_hash_honored_when_differs_from_wire_body() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(routes::VERBATIM_REQUEST_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
 
     let sig_response = app
         .oneshot(
@@ -2324,9 +2334,172 @@ async fn test_x_request_hash_honored_when_differs_from_wire_body() {
         body["text"]
             .as_str()
             .unwrap()
-            .starts_with(&format!("test-model:{header_hash}:")),
-        "When X-Request-Hash differs from wire body hash, signed text must use header hash"
+            .starts_with(&format!("test-model:{wire_hash}:")),
+        "Signed text must always bind to the received wire body hash, never X-Request-Hash: {body}"
     );
+}
+
+#[tokio::test]
+async fn test_trusted_verbatim_headers_apply_post_hash_and_keep_wire_signature() {
+    use sha2::{Digest, Sha256};
+
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_raw(
+                    "data: {\"id\":\"chatcmpl-verbatim-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    "text/event-stream",
+                ),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let app = build_test_app(&mock_server.uri());
+
+    // Exact raw client JSON with custom key order, whitespace, and client-supplied
+    // cache_salt, priority, request_priority, rid, request_id.
+    let raw_client_body = b"{ \"stream\" : true , \"model\": \"test-model\", \"messages\": [{\"role\": \"user\", \"content\": \"hello\"}], \"cache_salt\": \"client-forged\", \"priority\": 99, \"request_priority\": 99, \"rid\": \"evil-rid\", \"request_id\": \"evil-req-id\" }";
+    let expected_request_hash = hex::encode(Sha256::digest(raw_client_body));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(auth_header().0, auth_header().1)
+                .header("x-nearai-include-usage", "true")
+                .header("x-nearai-cache-salt", "gateway-org-salt-abc123")
+                .header("x-nearai-priority", "-2")
+                .body(Body::from(&raw_client_body[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let _stream_body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+
+    // Verify upstream received server-controlled fields, never client overrides.
+    let requests = mock_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let upstream_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(upstream_body["stream_options"]["include_usage"], true);
+    assert_eq!(
+        upstream_body["stream_options"]["continuous_usage_stats"],
+        true
+    );
+    assert_eq!(upstream_body["cache_salt"], "gateway-org-salt-abc123");
+    assert_eq!(upstream_body["priority"], -2);
+    assert!(upstream_body.get("request_priority").is_none());
+    assert!(upstream_body.get("rid").is_none());
+    assert!(upstream_body.get("request_id").is_none());
+
+    // Verify signed text binds to the exact unmodified raw client bytes.
+    let sig_response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/signature/chatcmpl-verbatim-stream?signing_algo=ecdsa")
+                .header(auth_header().0, auth_header().1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sig_response.status(), StatusCode::OK);
+    let sig_json = body_to_json(sig_response).await;
+    assert!(
+        sig_json["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("test-model:{expected_request_hash}:")),
+        "Signature must hash exact raw wire body: {sig_json}"
+    );
+}
+
+#[tokio::test]
+async fn test_min_e2ee_version_enforces_floor_and_preserves_default_v1() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-e2ee-floor",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let app_min_3 = build_test_app_inner(
+        &mock_server.uri(),
+        TestAppOptions {
+            min_e2ee_version: 3,
+            ..Default::default()
+        },
+    );
+
+    let client_ed25519 = signing::Ed25519Context::from_key_bytes(&[0x33; 32]).unwrap();
+    let client_pub_hex = client_ed25519.signing_public_key.clone();
+
+    // Unversioned (defaults to v1) and explicit v2 must be rejected when min=3.
+    for hdr in [None, Some("1"), Some("2")] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header(auth_header().0, auth_header().1)
+            .header("x-signing-algo", "ed25519")
+            .header("x-client-pub-key", &client_pub_hex);
+        if let Some(v) = hdr {
+            req = req.header("x-encryption-version", v);
+        }
+        let resp = app_min_3
+            .clone()
+            .oneshot(
+                req.body(Body::from(
+                    serde_json::json!({"model": "test-model", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "version={hdr:?}");
+        let body = body_to_json(resp).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("below minimum supported version 3"),
+            "unexpected error for {hdr:?}: {body}"
+        );
+    }
+
+    // Explicit v3 is accepted when min=3.
+    let resp = app_min_3
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(auth_header().0, auth_header().1)
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", &client_pub_hex)
+                .header("x-encryption-version", "3")
+                .body(Body::from(
+                    serde_json::json!({"model": "test-model", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 // ---- Strip empty tool_calls ----
@@ -4753,6 +4926,7 @@ fn build_test_app_with_cloud_api_retries(
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
     };
 
     let ecdsa_key: [u8; 32] = [
@@ -8071,6 +8245,7 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
     };
 
     let ecdsa_key: [u8; 32] = [
@@ -8636,6 +8811,7 @@ async fn start_ohttp_server_with_options(
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
     };
 
     let ecdsa = signing::EcdsaContext::from_key_bytes(&ecdsa_key).unwrap();

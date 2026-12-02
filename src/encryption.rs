@@ -76,10 +76,35 @@ impl EncryptionContext {
     }
 }
 
-/// Extract encryption context from request headers.
+/// Extract encryption context from request headers using the default minimum version (1).
 /// Both `X-Signing-Algo` and `X-Client-Pub-Key` must be present together, or neither.
 pub fn extract_encryption_context(
     headers: &axum::http::HeaderMap,
+) -> Result<Option<EncryptionContext>, AppError> {
+    extract_encryption_context_with_min_version(headers, crate::config::DEFAULT_MIN_E2EE_VERSION)
+}
+
+fn e2ee_version_label(version: u8) -> &'static str {
+    match version {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        _ => "other",
+    }
+}
+
+fn e2ee_algo_label(algo: EncryptionAlgo) -> &'static str {
+    match algo {
+        EncryptionAlgo::Ecdsa => "ecdsa",
+        EncryptionAlgo::Ed25519 => "ed25519",
+    }
+}
+
+/// Extract encryption context from request headers and enforce `min_version`.
+/// Both `X-Signing-Algo` and `X-Client-Pub-Key` must be present together, or neither.
+pub fn extract_encryption_context_with_min_version(
+    headers: &axum::http::HeaderMap,
+    min_version: u8,
 ) -> Result<Option<EncryptionContext>, AppError> {
     let algo_hdr = headers
         .get("x-signing-algo")
@@ -146,6 +171,19 @@ pub fn extract_encryption_context(
                 )));
             }
 
+            if version < min_version {
+                metrics::counter!(
+                    "e2ee_requests_total",
+                    "version" => e2ee_version_label(version),
+                    "algo" => e2ee_algo_label(algo),
+                    "outcome" => "rejected_min_version"
+                )
+                .increment(1);
+                return Err(AppError::BadRequest(format!(
+                    "E2EE version {version} is below minimum supported version {min_version}; upgrade to E2EE v{min_version} or higher"
+                )));
+            }
+
             let encrypt_all_fields = version == 3
                 || headers
                     .get("x-encrypt-all-fields")
@@ -165,6 +203,13 @@ pub fn extract_encryption_context(
                 // v1/v2: same Ed25519 point checks before inference; key bytes unchanged.
                 context.canonical_reply_key()?;
             }
+            metrics::counter!(
+                "e2ee_requests_total",
+                "version" => e2ee_version_label(version),
+                "algo" => e2ee_algo_label(algo),
+                "outcome" => "accepted"
+            )
+            .increment(1);
             Ok(Some(context))
         }
     }

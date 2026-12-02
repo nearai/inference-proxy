@@ -98,7 +98,10 @@ pub async fn embeddings(
 ) -> Result<Response, AppError> {
     let reporter = make_usage_reporter(&auth, &state);
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
 
     json_passthrough_encrypted(
         state,
@@ -127,7 +130,10 @@ pub async fn rerank(
 ) -> Result<Response, AppError> {
     let reporter = make_usage_reporter(&auth, &state);
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
     let url_override = state.config.rerank_url_override.clone();
     // The permit is held until the complete upstream response is read.
     let _permit = state.rerank_limiter.admit(&auth)?;
@@ -159,7 +165,10 @@ pub async fn score(
 ) -> Result<Response, AppError> {
     let reporter = make_usage_reporter(&auth, &state);
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
     let url_override = state.config.score_url_override.clone();
 
     json_passthrough_encrypted(
@@ -189,7 +198,10 @@ pub async fn images_generations(
 ) -> Result<Response, AppError> {
     let reporter = make_usage_reporter(&auth, &state);
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
     let url_override = state.config.images_url_override.clone();
 
     json_passthrough_encrypted(
@@ -218,7 +230,10 @@ pub async fn images_edits(
     mut multipart: Multipart,
 ) -> Result<Response, AppError> {
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
     let max_size = state.config.max_image_request_size;
     let mut form = reqwest::multipart::Form::new();
     let mut total_size: usize = 0;
@@ -331,7 +346,10 @@ pub async fn audio_transcriptions(
     mut multipart: Multipart,
 ) -> Result<Response, AppError> {
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
     let max_size = state.config.max_audio_request_size;
     let mut form = reqwest::multipart::Form::new();
     let mut total_size: usize = 0;

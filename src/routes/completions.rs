@@ -10,7 +10,9 @@ use crate::encryption::{self, Endpoint};
 use crate::error::AppError;
 use crate::model_metrics::ModelRequest;
 use crate::proxy::{self, make_usage_reporter_for, ProxyOpts, ResponseShape, UsageType};
-use crate::routes::chat::{read_body_with_limit, resolve_request_hash_for_signing};
+use crate::routes::chat::{
+    read_body_with_limit, resolve_request_hash_for_signing, trusted_include_usage,
+};
 use crate::routes::completion_placement::place_completion;
 use crate::routes::ROUTE_COMPLETIONS;
 use crate::{AppState, RequestStart, TracingIds};
@@ -51,11 +53,8 @@ async fn serve(
     let request_body = read_body_with_limit(body, state.config.max_request_size).await?;
 
     let mut request_json = proxy::parse_json_object(&request_body)?;
-    // On the direct `sk-` path the backend assigns its own id. Trusted
-    // gateway traffic is unaffected.
-    if auth.cloud_api_key.is_some() {
-        proxy::strip_client_request_ids(&mut request_json);
-    }
+    // Strip client-supplied engine request id fields after hashing the wire body.
+    proxy::strip_client_request_ids(&mut request_json);
 
     // See the chat route: the process's one model, or the list entry the
     // body's `model` names.
@@ -71,17 +70,16 @@ async fn serve(
         state.config.priority_lower_first,
     );
     // Engine prompt-cache namespace; see the chat route.
-    crate::cache_salt::apply(&mut request_json, &auth)?;
+    crate::cache_salt::apply(&mut request_json, &headers, &auth)?;
 
-    // Extract encryption context from headers
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
+    // Extract encryption context from headers and enforce configured floor.
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
-    let original_request_hash = Some(resolve_request_hash_for_signing(
-        &headers,
-        &request_body,
-        auth.cloud_api_key.is_none(),
-    ));
+    let original_request_hash = Some(resolve_request_hash_for_signing(&request_body));
 
     // Decrypt request fields if encryption is active
     if let Some(ref ctx) = enc_ctx {
@@ -131,7 +129,9 @@ async fn serve(
     // on every chunk, making an interrupted stream billable (nearai/infra#98).
     // include_usage alone only emits usage in the final chunk, which a stream
     // interrupted before [DONE] never reaches.
-    if auth.cloud_api_key.is_some() && is_stream {
+    let force_stream_usage = auth.cloud_api_key.is_some()
+        || trusted_include_usage(&headers, auth.cloud_api_key.is_none());
+    if force_stream_usage && is_stream {
         let stream_opts = request_json
             .get("stream_options")
             .and_then(|v| v.as_object())

@@ -135,6 +135,9 @@ fn start(list: Option<&Value>, env: &[(&str, &str)], metrics: Option<PrometheusH
                 .timeout(timeout)
                 .build()?)
         },
+        // No policy and no timeout: what the decision backend's client needs
+        // is the library's, and is tested as such.
+        client_builder: &|headers| reqwest::Client::builder().default_headers(headers),
     };
     let state = if process.config.model_list.is_some() {
         model_list::app_state(process).expect("the list starts")
@@ -157,6 +160,7 @@ fn single_model_state(process: model_list::Process<'_>) -> AppState {
         http_client,
         metrics_handle,
         backend_client,
+        client_builder: _,
     } = process;
     let mut backend_headers = reqwest::header::HeaderMap::new();
     if let Some(token) = &config.backend_token {
@@ -2657,12 +2661,1136 @@ async fn list_mode_serves_only_the_routes_defined_for_several_models() {
         routes::ROUTE_AUDIO_TRANSCRIPTIONS,
         routes::ROUTE_INTERNAL_GPU_EVIDENCE,
         routes::ROUTE_OHTTP_RELAY,
+        // Served only with a `decide_batch` backend.
+        routes::ROUTE_DECIDE_BATCH,
     ] {
-        let request = post(route, Some("test-token"), &body_for(Some(json!(ALPHA))));
+        for bearer in [None, Some("test-token")] {
+            let request = post(route, bearer, &body_for(Some(json!(ALPHA))));
+            let response = gateway.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["message"], "Endpoint not found", "{route}");
+        }
+    }
+    backend.verify().await;
+}
+
+// ---------------------------------------------------------------------------
+// Decision batches
+// ---------------------------------------------------------------------------
+
+const DECIDER: &str = "example/decider";
+const DECIDE: &str = routes::ROUTE_DECIDE_BATCH;
+const CUSTOMER: &str = "sk-live-customer";
+
+/// A list whose `/decide/batch` goes to `backend`, with room for
+/// `concurrency` batches at once.
+fn decision_list(backend: &str, concurrency: u32) -> Value {
+    json!({
+        "models": [{"id": ALPHA, "backend_urls": [unreachable_backend_url()]}],
+        "listed_models": [{
+            "id": DECIDER,
+            "capacity_concurrency": concurrency,
+            "discount_to_user": 0.25,
+            "decide_batch": {
+                "backend_url": backend,
+                "backend_token_env": "VLLM_BACKEND_TOKEN_DECIDER"
+            }
+        }]
+    })
+}
+
+fn start_decision_gateway(
+    list: &Value,
+    cloud: &MockServer,
+    env: &[(&str, &str)],
+    metrics: Option<PrometheusHandle>,
+) -> Gateway {
+    let cloud = cloud.uri();
+    let mut vars = vec![
+        ("CLOUD_API_URL", cloud.as_str()),
+        ("CLOUD_API_USAGE_TOKEN", "usage-secret"),
+        ("VLLM_BACKEND_TOKEN_DECIDER", "decider-secret"),
+        // A served model's default, which must not reach the decision model.
+        ("VLLM_PROXY_DISCOUNT_TO_USER", "0.15"),
+    ];
+    vars.extend_from_slice(env);
+    start_list(list, &vars, metrics)
+}
+
+fn decision_gateway(backend: &str, cloud: &MockServer, concurrency: u32) -> Gateway {
+    start_decision_gateway(&decision_list(backend, concurrency), cloud, &[], None)
+}
+
+/// A body whose bytes a re-serialized one would not keep.
+const BATCH: &str = r#"{ "b" : [ "caf\u00e9", 1.0 ],"a":{ } }"#;
+
+/// An answer to one question, formatted as no serializer here would.
+fn answer(ok: bool, usage: &str) -> String {
+    format!(
+        r#"{{ "results":[ {{"answers":[ {{"ok":{ok},"result":null}} ]}} ],  "meta":{{"model":"backend-name","usage":{usage}}} }}"#
+    )
+}
+
+const USAGE: &str = r#"{"billed_input_tokens":130,"input_tokens":120,"output_tokens":15}"#;
+
+fn decide(bearer: Option<&str>, body: impl Into<Body>) -> Request<Body> {
+    let mut request = Request::builder().method("POST").uri(DECIDE);
+    if let Some(bearer) = bearer {
+        request = request.header("authorization", format!("Bearer {bearer}"));
+    }
+    request.body(body.into()).unwrap()
+}
+
+async fn send_batch(gateway: &Gateway) -> axum::response::Response {
+    let request = decide(Some(CUSTOMER), BATCH);
+    gateway.app.clone().oneshot(request).await.unwrap()
+}
+
+fn json_answer(status: u16, body: String) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body, "application/json")
+}
+
+/// A decision backend that answers every request with `response`.
+async fn decision_backend(response: ResponseTemplate) -> MockServer {
+    let backend = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(DECIDE))
+        .respond_with(response)
+        .mount(&backend)
+        .await;
+    backend
+}
+
+/// What a backend does with a request: wait, write these bytes as they are,
+/// and close the connection, or leave it open and silent (`hold`).
+#[derive(Clone)]
+struct Scripted {
+    wait: Duration,
+    bytes: String,
+    hold: bool,
+}
+
+/// A backend that reads each whole request and does what `script` says for
+/// it, and the number of requests it has read.
+async fn scripted_backend(
+    script: impl Fn(&str) -> Scripted + Clone + Send + 'static,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = read.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (script, counted) = (script.clone(), counted.clone());
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !is_whole(&request) {
+                    if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = script(&String::from_utf8_lossy(&request));
+                tokio::time::sleep(answer.wait).await;
+                let _ = socket.write_all(answer.bytes.as_bytes()).await;
+                if answer.hold {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{address}"), read)
+}
+
+/// Whether `request` has its head and the body its `content-length` says.
+fn is_whole(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, value)| value.trim().parse().unwrap());
+    body.len() >= length
+}
+
+/// A backend that answers each request with `response`.
+async fn raw_backend(response: &'static str, hold: bool) -> String {
+    let answer = Scripted {
+        wait: Duration::ZERO,
+        bytes: response.to_string(),
+        hold,
+    };
+    scripted_backend(move |_| answer.clone()).await.0
+}
+
+/// No report is posted. Reports leave off the request path, so give a wrong
+/// one time to arrive.
+async fn assert_nothing_billed(cloud: &MockServer) {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reports = requests_to(cloud, "/v1/internal/usage").await;
+    assert!(reports.is_empty(), "{} usage reports", reports.len());
+}
+
+fn header_of(response: &axum::response::Response, name: &str) -> Option<String> {
+    let value = response.headers().get(name)?;
+    Some(value.to_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn a_decision_batch_passes_through_unchanged_and_is_billed_as_the_bound_model() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let sent_back = answer(true, USAGE);
+    let backend = decision_backend(
+        json_answer(200, sent_back.clone()).insert_header("x-answer-id", "theirs"),
+    )
+    .await;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let gateway = start_decision_gateway(
+        &decision_list(&backend.uri(), 4),
+        &cloud,
+        &[],
+        Some(handle.clone()),
+    );
+
+    // Two requests with the same caller id and every kind of caller header.
+    let callers_id = "6f1c1f0e-5d3c-4b7e-9d58-0f7f6d1c2b3a";
+    let mut inference_ids = BTreeSet::new();
+    for _ in 0..2 {
+        let mut request = decide(Some(CUSTOMER), BATCH);
+        for (name, value) in [
+            ("x-request-id", callers_id),
+            ("content-type", "text/plain"),
+            ("accept", "text/html"),
+            ("user-agent", "caller/1.0"),
+            ("cookie", "a=b"),
+            ("forwarded", "for=192.0.2.1"),
+            (
+                "traceparent",
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            ),
+            ("x-api-key", "callers-key"),
+            ("x-forwarded-for", "192.0.2.1"),
+            ("x-org-id", "callers-org"),
+            ("x-workspace-id", "callers-workspace"),
+            ("x-anything", "else"),
+        ] {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
         let response = gateway.app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header_of(&response, "content-type").as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(header_of(&response, "x-answer-id"), None);
+        inference_ids.extend(header_of(&response, "inference-id"));
+        assert_eq!(text_body(response).await, sent_back);
+    }
+
+    let sent = requests_to(&backend, DECIDE).await;
+    let reports = usage_reports(&cloud, 2).await;
+    assert_eq!((sent.len(), reports.len()), (2, 2));
+    let mut upstream_ids = BTreeSet::new();
+    for request in &sent {
+        assert_eq!(request.body, BATCH.as_bytes(), "the body is not rewritten");
+        // Exactly these headers, with the gateway's own values.
+        let names: BTreeSet<&str> = request.headers.keys().map(|name| name.as_str()).collect();
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "accept",
+                "authorization",
+                "content-length",
+                "content-type",
+                "host",
+                "x-request-id"
+            ])
+        );
+        assert_eq!(bearer_of(request).as_deref(), Some("Bearer decider-secret"));
+        assert_eq!(request.headers["content-type"], "application/json");
+        assert_eq!(request.headers["accept"], "*/*");
+        let id = request.headers["x-request-id"].to_str().unwrap();
+        uuid::Uuid::parse_str(id).expect("the server's own id");
+        upstream_ids.insert(id.to_string());
+    }
+    // The ids billed are the ones the backend was given, one for each
+    // request, and `inference-id` is the one cloud-api derives from each.
+    assert_eq!(upstream_ids.len(), 2, "one id for each request");
+    assert!(!upstream_ids.contains(callers_id));
+    let billed_ids: BTreeSet<String> = reports
+        .iter()
+        .map(|report| report["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(billed_ids, upstream_ids);
+    let namespace = uuid::Uuid::from_u128(0x1966acaf_9f95_5dab_b8f0_03a51c091314);
+    let derived: BTreeSet<String> = upstream_ids
+        .iter()
+        .map(|id| uuid::Uuid::new_v5(&namespace, id.as_bytes()).to_string())
+        .collect();
+    assert_eq!(inference_ids, derived);
+    for report in &reports {
+        assert_eq!(report["type"], "chat_completion");
+        assert_eq!(report["model"], DECIDER, "not the backend's name for it");
+        assert_eq!(report["input_tokens"], 130, "the billed count");
+        assert_eq!(report["output_tokens"], 15);
+        assert_eq!(report["discount_to_user"].as_f64(), Some(0.25));
+        assert_eq!(report["organization_id"], "org");
+        assert_eq!(report["workspace_id"], "ws");
+        assert_eq!(report["api_key_id"], "k");
+    }
+    let metrics = handle.render();
+    assert_eq!(
+        samples(&metrics, MODEL_REQUESTS),
+        BTreeSet::from([responses(DECIDE, 200, DECIDER, 2)])
+    );
+    let completed: Vec<&str> = metrics
+        .lines()
+        .filter(|line| line.starts_with("inference_proxy_completed_requests_total{"))
+        .collect();
+    assert_eq!(completed.len(), 1, "{completed:?}");
+    assert!(
+        completed[0].contains("mode=\"decide_batch\"")
+            && completed[0].contains("model=\"example/decider\"")
+            && completed[0].ends_with(" 2"),
+        "{completed:?}"
+    );
+}
+
+/// Whatever the scheme, no redirect is followed, and the time a batch has is
+/// the route's own unless the process's is shorter.
+#[tokio::test]
+async fn a_decision_backends_client_has_its_own_policy_and_time() {
+    let cloud = cloud_api(CUSTOMER).await;
+    for backend in ["https://decider.example", "http://127.0.0.1:8010"] {
+        for (process_timeout, expected) in [("3600", 120), ("90", 90)] {
+            let gateway = start_decision_gateway(
+                &decision_list(backend, 1),
+                &cloud,
+                &[("VLLM_PROXY_TIMEOUT_SECS", process_timeout)],
+                None,
+            );
+            let models = gateway.state.models.as_ref().unwrap();
+            let decide_batch = models.decide_batch().unwrap();
+            assert_eq!(decide_batch.timeout, Duration::from_secs(expected));
+            // What a client does with a redirect from an https server is only
+            // shown by its `Debug` text, without a TLS server to test it on.
+            let client = format!("{:?}", decide_batch.client);
+            assert!(
+                client.contains("redirect_policy") && client.contains("Policy(None)"),
+                "{backend}: {client}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_decision_model_without_a_discount_is_billed_at_list_price() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let backend = decision_backend(json_answer(200, answer(true, USAGE))).await;
+    let mut list = decision_list(&backend.uri(), 4);
+    let entry = list["listed_models"][0].as_object_mut().unwrap();
+    entry.remove("discount_to_user");
+    // The process-level default is for the served models.
+    let gateway = start_decision_gateway(&list, &cloud, &[], None);
+    assert_eq!(send_batch(&gateway).await.status(), StatusCode::OK);
+    let reports = usage_reports(&cloud, 1).await;
+    assert!(reports[0].get("discount_to_user").is_none(), "{reports:?}");
+}
+
+#[tokio::test]
+async fn a_batch_that_answered_nothing_is_returned_and_not_billed() {
+    let cloud = cloud_api(CUSTOMER).await;
+    for usage in ["null", USAGE] {
+        let sent_back = answer(false, usage);
+        let backend = decision_backend(json_answer(200, sent_back.clone())).await;
+        let response = send_batch(&decision_gateway(&backend.uri(), &cloud, 4)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header_of(&response, "inference-id"), None);
+        assert_eq!(text_body(response).await, sent_back);
+    }
+    assert_nothing_billed(&cloud).await;
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_billed_is_a_502_and_does_not_reach_the_caller() {
+    let cloud = cloud_api(CUSTOMER).await;
+    for response in [
+        json_answer(200, answer(true, "null")),
+        json_answer(200, answer(true, r#"{"billed_input_tokens":0}"#)),
+        json_answer(200, r#"{"answers":"secret-answer"}"#.to_string()),
+        ResponseTemplate::new(200).set_body_string("secret-answer"),
+    ] {
+        let backend = decision_backend(response).await;
+        let gateway = decision_gateway(&backend.uri(), &cloud, 1);
+        let response = send_batch(&gateway).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = text_body(response).await;
+        assert!(!body.contains("secret-answer") && !body.contains("results"));
+        let models = gateway.state.models.as_ref().unwrap();
+        let in_flight = &models.decide_batch().unwrap().in_flight;
+        assert_eq!(in_flight.available_permits(), 1, "its place is free again");
+    }
+    assert_nothing_billed(&cloud).await;
+}
+
+#[tokio::test]
+async fn only_an_allowed_customer_key_reaches_the_decision_backend() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let backend = MockServer::start().await;
+    expect_untouched(&backend).await;
+    let status = |gateway: &Gateway, bearer: Option<&str>| {
+        let app = gateway.app.clone();
+        let request = decide(bearer, BATCH);
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let gateway = decision_gateway(&backend.uri(), &cloud, 4);
+    for bearer in [
+        None,
+        Some("sk-live-unknown"),
+        // The operator's config token.
+        Some("test-token"),
+        // The backend's own bearer is not a key here.
+        Some("decider-secret"),
+    ] {
+        assert_eq!(
+            status(&gateway, bearer).await,
+            StatusCode::UNAUTHORIZED,
+            "{bearer:?}"
+        );
+    }
+    // A valid key of an organization this gateway does not serve.
+    let gateway = start_decision_gateway(
+        &decision_list(&backend.uri(), 4),
+        &cloud,
+        &[("VLLM_PROXY_ALLOWED_ORG_IDS", "another-org")],
+        None,
+    );
+    assert_eq!(
+        status(&gateway, Some(CUSTOMER)).await,
+        StatusCode::FORBIDDEN
+    );
+    backend.verify().await;
+    assert_nothing_billed(&cloud).await;
+}
+
+#[tokio::test]
+async fn a_refused_request_passes_through_and_everything_else_is_the_gateways_answer() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let detail = r#"{"detail":"backend-detail"}"#.to_string();
+    let elsewhere = MockServer::start().await;
+    expect_untouched(&elsewhere).await;
+    // (backend status, status sent, its body is returned, `Retry-After` kept)
+    for (status, expected, body_kept, retry_kept) in [
+        (400, 400, true, false),
+        (422, 422, true, false),
+        // Only the status: the bodies are about the backend.
+        (413, 413, false, false),
+        (429, 429, false, true),
+        (500, 500, false, true),
+        (503, 503, false, true),
+        // Between this gateway and the backend, not the caller's to act on.
+        (401, 502, false, false),
+        (402, 502, false, false),
+        (403, 502, false, false),
+        (404, 502, false, false),
+        (405, 502, false, false),
+        // Not followed: the target would be sent the batch.
+        (302, 502, false, false),
+        (307, 502, false, false),
+        (308, 502, false, false),
+    ] {
+        let backend = decision_backend(
+            json_answer(status, detail.clone())
+                .insert_header("retry-after", "7")
+                .insert_header("location", format!("{}{DECIDE}", elsewhere.uri())),
+        )
+        .await;
+        let response = send_batch(&decision_gateway(&backend.uri(), &cloud, 4)).await;
+        assert_eq!(response.status().as_u16(), expected, "{status}");
+        assert_eq!(header_of(&response, "location"), None, "{status}");
+        assert_eq!(
+            header_of(&response, "retry-after").as_deref(),
+            retry_kept.then_some("7"),
+            "{status}"
+        );
+        let body = text_body(response).await;
+        if body_kept {
+            assert_eq!(body, detail, "{status}");
+        } else {
+            assert!(!body.contains("backend-detail"), "{status}: {body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let expected = match status {
+                413 => "payload_too_large",
+                429 => "overloaded",
+                _ => "upstream_error",
+            };
+            assert_eq!(body["error"]["type"], expected, "{status}");
+        }
+        assert_eq!(requests_to(&backend, DECIDE).await.len(), 1, "{status}");
+    }
+    elsewhere.verify().await;
+
+    // A success other than 200 is none, even with an answer that could be
+    // billed.
+    for status in [201, 202, 206] {
+        let backend = decision_backend(json_answer(status, answer(true, USAGE))).await;
+        let response = send_batch(&decision_gateway(&backend.uri(), &cloud, 4)).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{status}");
+    }
+
+    // A 429 always says when to come back, and an error page is not returned.
+    let page = ResponseTemplate::new(429).set_body_raw("<html>backend-detail", "text/html");
+    let backend = decision_backend(page).await;
+    let response = send_batch(&decision_gateway(&backend.uri(), &cloud, 4)).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(header_of(&response, "retry-after").as_deref(), Some("2"));
+    let page = ResponseTemplate::new(400).set_body_raw("<html>backend-detail", "text/html");
+    let backend = decision_backend(page).await;
+    let response = send_batch(&decision_gateway(&backend.uri(), &cloud, 4)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!text_body(response).await.contains("backend-detail"));
+    assert_nothing_billed(&cloud).await;
+}
+
+#[tokio::test]
+async fn an_answer_that_is_missing_late_or_cut_short_keeps_what_its_status_says() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let one_second = [("VLLM_PROXY_TIMEOUT_SECS", "1")];
+    // (what the backend writes, it then stays silent, status, `Retry-After`)
+    for (response, hold, expected, retry_after) in [
+        // Nothing, or not HTTP.
+        ("", false, 502, None),
+        ("not http\r\n\r\n", false, 502, None),
+        // A body shorter than it was said to be.
+        (
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 99\r\n\r\n{",
+            false,
+            502,
+            None,
+        ),
+        (
+            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 99\r\n\r\n{",
+            false,
+            400,
+            None,
+        ),
+        (
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 9\r\ncontent-length: 99\r\n\r\n{",
+            false,
+            429,
+            Some("9"),
+        ),
+        (
+            "HTTP/1.1 503 Service Unavailable\r\nretry-after: 9\r\ncontent-length: 99\r\n\r\n{",
+            false,
+            503,
+            Some("9"),
+        ),
+        // Out of time, before and after the head of the answer.
+        ("", true, 504, None),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 99\r\n\r\n{",
+            true,
+            504,
+            None,
+        ),
+        (
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 9\r\ncontent-length: 99\r\n\r\n{",
+            true,
+            429,
+            Some("9"),
+        ),
+    ] {
+        let backend = raw_backend(response, hold).await;
+        let list = decision_list(&backend, 1);
+        let gateway = start_decision_gateway(&list, &cloud, &one_second, None);
+        let sent = send_batch(&gateway).await;
+        assert_eq!(sent.status().as_u16(), expected, "{response:?} {hold}");
+        assert_eq!(
+            header_of(&sent, "retry-after").as_deref(),
+            retry_after,
+            "{response:?} {hold}"
+        );
+        json_body(sent).await;
+        // Whatever happened, the only place is free again.
+        let decide_batch = gateway.state.models.as_ref().unwrap().decide_batch();
+        assert_eq!(decide_batch.unwrap().in_flight.available_permits(), 1);
+    }
+
+    // Nothing listens.
+    let gateway = decision_gateway(&unreachable_backend_url(), &cloud, 4);
+    assert_eq!(send_batch(&gateway).await.status(), StatusCode::BAD_GATEWAY);
+    assert_nothing_billed(&cloud).await;
+}
+
+#[tokio::test]
+async fn a_decision_batch_the_gateway_cannot_take_is_refused_before_the_backend() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let backend = MockServer::start().await;
+    expect_untouched(&backend).await;
+    let list = decision_list(&backend.uri(), 4);
+    let gateway = start_decision_gateway(&list, &cloud, &[], None);
+    let smaller = [("VLLM_PROXY_MAX_REQUEST_SIZE", "1000")];
+    let smaller = start_decision_gateway(&list, &cloud, &smaller, None);
+    for (gateway, limit) in [
+        (&gateway, routes::decide::MAX_REQUEST_BYTES),
+        // The process's own limit, where it is lower.
+        (&smaller, 1000),
+    ] {
+        let request = decide(Some(CUSTOMER), vec![b' '; limit + 1]);
+        let response = gateway.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{limit}");
+    }
+
+    // A caller that expects an encrypted answer must not get a plain one.
+    let mut request = decide(Some(CUSTOMER), BATCH);
+    for (name, value) in [
+        ("x-signing-algo", "ed25519".to_string()),
+        ("x-client-pub-key", "aa".repeat(32)),
+    ] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let response = gateway.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    backend.verify().await;
+    assert_nothing_billed(&cloud).await;
+}
+
+#[tokio::test]
+async fn the_largest_bodies_pass_whole_and_a_larger_answer_is_refused() {
+    // As documented.
+    assert_eq!(routes::decide::MAX_REQUEST_BYTES, 8 * 1024 * 1024);
+    assert_eq!(routes::decide::MAX_RESPONSE_BYTES, 32 * 1024 * 1024);
+    let cloud = cloud_api(CUSTOMER).await;
+    // Padded with white space, so each is an answer that could be billed.
+    let padded = |bytes: usize| {
+        let mut body = answer(true, USAGE);
+        body.push_str(&" ".repeat(bytes - body.len()));
+        body
+    };
+    let limit = routes::decide::MAX_RESPONSE_BYTES;
+    for (bytes, expected) in [
+        (limit, StatusCode::OK),
+        (limit + 1, StatusCode::BAD_GATEWAY),
+    ] {
+        let backend = decision_backend(json_answer(200, padded(bytes))).await;
+        let gateway = decision_gateway(&backend.uri(), &cloud, 4);
+        // Larger than the framework's own default limit.
+        let largest = vec![b' '; routes::decide::MAX_REQUEST_BYTES];
+        let request = decide(Some(CUSTOMER), largest);
+        let response = gateway.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{bytes}");
+        let sent = requests_to(&backend, DECIDE).await;
+        assert_eq!(sent[0].body.len(), routes::decide::MAX_REQUEST_BYTES);
+        if expected == StatusCode::OK {
+            assert_eq!(text_body(response).await.len(), bytes);
+        }
+    }
+    let reports = usage_reports(&cloud, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(usage_reports(&cloud, 1).await.len(), reports.len());
+    assert_eq!(
+        reports.len(),
+        1,
+        "one report, for the answer that was returned"
+    );
+}
+
+#[tokio::test]
+async fn the_declared_concurrency_is_the_most_decision_batches_in_flight() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let backend = decision_backend(
+        json_answer(200, answer(true, USAGE)).set_delay(Duration::from_millis(600)),
+    )
+    .await;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let list = decision_list(&backend.uri(), 1);
+    let gateway = start_decision_gateway(&list, &cloud, &[], Some(handle.clone()));
+
+    let in_flight = || {
+        let metrics = handle.render();
+        let line = metrics
+            .lines()
+            .find(|line| line.starts_with("decide_batch_inflight{model=\"example/decider\"}"));
+        line.expect("the gauge")
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(in_flight(), "0", "from the start");
+    let second = async {
+        requests_to_eventually(&backend, DECIDE, 1).await;
+        assert_eq!(in_flight(), "1");
+        send_batch(&gateway).await
+    };
+    let (first, second) = tokio::join!(send_batch(&gateway), second);
+    assert_eq!(in_flight(), "0");
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(header_of(&second, "retry-after").as_deref(), Some("2"));
+    assert_eq!(json_body(second).await["error"]["type"], "overloaded");
+    assert_eq!(requests_to(&backend, DECIDE).await.len(), 1);
+
+    // The place is free again, and both outcomes are counted.
+    assert_eq!(send_batch(&gateway).await.status(), StatusCode::OK);
+    assert_eq!(
+        samples(&handle.render(), MODEL_REQUESTS),
+        BTreeSet::from([
+            responses(DECIDE, 200, DECIDER, 2),
+            responses(DECIDE, 429, DECIDER, 1)
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_batch_whose_caller_left_keeps_its_place_and_is_billed() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let backend = MockServer::start().await;
+    for (body, delay) in [("short", 800), ("long", 1_600)] {
+        Mock::given(method("POST"))
+            .and(path(DECIDE))
+            .and(wiremock::matchers::body_string(body))
+            .respond_with(
+                json_answer(200, answer(true, USAGE)).set_delay(Duration::from_millis(delay)),
+            )
+            .mount(&backend)
+            .await;
+    }
+    let gateway = decision_gateway(&backend.uri(), &cloud, 2);
+    let send = |body: &'static str| {
+        let app = gateway.app.clone();
+        app.oneshot(decide(Some(CUSTOMER), body))
+    };
+
+    // A server drops the request when its caller leaves.
+    tokio::select! {
+        _ = send("short") => panic!("answered before the caller left"),
+        _ = send("long") => panic!("answered before the caller left"),
+        _ = requests_to_eventually(&backend, DECIDE, 2) => {}
+    }
+    // The backend still works on both, so there is no place for another.
+    let response = send_batch(&gateway).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_nothing_billed(&cloud).await;
+
+    // What a shutdown waits for: every batch, not the first to end.
+    let models = gateway.state.models.as_ref().unwrap();
+    let decide_batch = models.decide_batch().unwrap();
+    assert_eq!(decide_batch.in_flight.available_permits(), 0);
+    decide_batch.idle().await;
+    assert_eq!(decide_batch.in_flight.available_permits(), 2);
+    let reports = usage_reports(&cloud, 2).await;
+    assert_eq!(reports.len(), 2);
+    for report in &reports {
+        assert_eq!(report["input_tokens"], 130);
+    }
+    assert_eq!(requests_to(&backend, DECIDE).await.len(), 2);
+    assert_eq!(
+        send("short").await.unwrap().status(),
+        StatusCode::OK,
+        "the places are free again"
+    );
+}
+
+/// `main` at shutdown: it ends such a batch, and its report, before it exits.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_binary_finishes_a_batch_whose_caller_left_before_it_exits() {
+    // A usage intake that takes its time.
+    let cloud = MockServer::start().await;
+    let key =
+        json!({"valid": true, "organization_id": "org", "workspace_id": "ws", "api_key_id": "k"});
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(key))
+        .mount(&cloud)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/internal/usage"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1_000)))
+        .mount(&cloud)
+        .await;
+    let backend = decision_backend(
+        json_answer(200, answer(true, USAGE)).set_delay(Duration::from_millis(1_500)),
+    )
+    .await;
+    let (cloud_url, catalog_url) = (cloud.uri(), format!("{}/v1/models", cloud.uri()));
+    let no_proxy_there = unreachable_backend_url();
+    let env = [
+        ("CLOUD_API_URL", cloud_url.as_str()),
+        ("CLOUD_API_USAGE_TOKEN", "usage-secret"),
+        ("VLLM_PROXY_MODELS_DOCUMENT_URL", catalog_url.as_str()),
+        ("VLLM_BACKEND_TOKEN_DECIDER", "decider-secret"),
+        ("VLLM_PROXY_USAGE_REPORT_MAX_IN_FLIGHT", "4"),
+        ("VLLM_PROXY_USAGE_REPORT_SHUTDOWN_DRAIN_SECS", "30"),
+        // A backend on this host is never reached through a proxy.
+        ("HTTP_PROXY", no_proxy_there.as_str()),
+        ("NO_PROXY", "127.0.0.1"),
+    ];
+    let local = backend.uri().replace("127.0.0.1", "localhost");
+    let mut binary = Binary::start(&decision_list(&local, 1), &env).await;
+
+    // Dropping the request closes its connection.
+    let request = reqwest::Client::new()
+        .post(format!("{}{DECIDE}", binary.base))
+        .bearer_auth(CUSTOMER)
+        .body(BATCH)
+        .send();
+    tokio::select! {
+        _ = request => panic!("answered before the caller left"),
+        _ = requests_to_eventually(&backend, DECIDE, 1) => {}
+    }
+    assert_nothing_billed(&cloud).await;
+
+    binary.terminate().await;
+    let reports = requests_to(&cloud, "/v1/internal/usage").await;
+    assert_eq!(reports.len(), 1, "{}", binary.log());
+    let accepted = binary.logged("Direct-key usage report accepted by Cloud API");
+    assert_eq!(accepted.len(), 1, "{}", binary.log());
+}
+
+/// Nothing of a request or its answer is ever logged: the binary at `trace`,
+/// for every way a batch can end. Every marker is something a caller or the
+/// backend sends. Each request leaves one line, also when its caller left.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_binary_logs_nothing_of_a_batch_or_its_answer() {
+    let http = |status: &str, kind: &str, body: &str| {
+        let length = body.len();
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\nretry-after: 3\r\n\
+             location: /marker-location\r\nx-answer: marker-answer-header\r\n\
+             content-length: {length}\r\n\r\n{body}"
+        )
+    };
+    let json = "application/json";
+    let marked = |ok, usage| answer(ok, usage).replace("backend-name", "marker-answer");
+    let refusal = r#"{"detail":"marker-refusal"}"#;
+    let now = Duration::ZERO;
+    let one_second = Duration::from_millis(1_000);
+    // (case, what the backend writes and when, it stays silent after, status)
+    let cases = [
+        (
+            "answered",
+            now,
+            http("200 OK", json, &marked(true, USAGE)),
+            false,
+            200,
+        ),
+        (
+            "unanswered",
+            now,
+            http("200 OK", json, &marked(false, "null")),
+            false,
+            200,
+        ),
+        (
+            "unbillable",
+            now,
+            http("200 OK", json, &marked(true, "null")),
+            false,
+            502,
+        ),
+        (
+            "misshapen",
+            now,
+            http("200 OK", json, r#"{"results":"marker-answer"}"#),
+            false,
+            502,
+        ),
+        (
+            "not-json",
+            now,
+            http("200 OK", "text/plain", "marker-answer"),
+            false,
+            502,
+        ),
+        (
+            "refused",
+            now,
+            http("400 Bad Request", json, refusal),
+            false,
+            400,
+        ),
+        (
+            "unprocessable",
+            now,
+            http("422 Unprocessable", json, refusal),
+            false,
+            422,
+        ),
+        (
+            "page",
+            now,
+            http("400 Bad Request", "text/html", "marker-page"),
+            false,
+            400,
+        ),
+        (
+            "large",
+            now,
+            http("413 Too Large", json, refusal),
+            false,
+            413,
+        ),
+        ("busy", now, http("429 Too Many", json, refusal), false, 429),
+        ("failed", now, http("500 Error", json, refusal), false, 500),
+        (
+            "unpaid",
+            now,
+            http("402 Payment Required", json, refusal),
+            false,
+            502,
+        ),
+        (
+            "moved",
+            now,
+            http("307 Temporary Redirect", json, refusal),
+            false,
+            502,
+        ),
+        (
+            "garbled",
+            now,
+            "marker-answer\r\n\r\n".to_string(),
+            false,
+            502,
+        ),
+        ("closed", now, String::new(), false, 502),
+        (
+            "cut-short",
+            now,
+            http("200 OK", json, &marked(true, USAGE)).replacen("length: ", "length: 9", 1),
+            false,
+            502,
+        ),
+        ("late", now, String::new(), true, 504),
+        (
+            "left",
+            one_second,
+            http("200 OK", json, &marked(true, USAGE)),
+            false,
+            0,
+        ),
+    ];
+    let script = cases.clone();
+    let (backend, reached) = scripted_backend(move |request| {
+        let case = script
+            .iter()
+            .find(|(name, ..)| request.contains(&format!("\"case\":\"{name}\"")));
+        let (_, wait, bytes, hold, _) = case.expect("a known case").clone();
+        Scripted { wait, bytes, hold }
+    })
+    .await;
+
+    let cloud = cloud_api(CUSTOMER).await;
+    let (cloud_url, catalog_url) = (cloud.uri(), format!("{}/v1/models", cloud.uri()));
+    let env = [
+        ("CLOUD_API_URL", cloud_url.as_str()),
+        ("CLOUD_API_USAGE_TOKEN", "usage-secret"),
+        ("VLLM_PROXY_MODELS_DOCUMENT_URL", catalog_url.as_str()),
+        ("VLLM_BACKEND_TOKEN_DECIDER", "decider-secret"),
+        ("VLLM_PROXY_TIMEOUT_SECS", "2"),
+        ("RUST_LOG", "trace"),
+    ];
+    let mut binary = Binary::start(&decision_list(&backend, 8), &env).await;
+    let client = reqwest::Client::new();
+    let send = |case: &str, key: &str, id: &str| {
+        client
+            .post(format!("{}{DECIDE}?q=marker-query", binary.base))
+            .bearer_auth(key)
+            .header("x-request-id", id)
+            .header("user-agent", "marker-agent")
+            .header("cookie", "marker-cookie")
+            .header("x-forwarded-for", "marker-address")
+            .header("x-anything", "marker-header")
+            .body(format!(r#"{{"case":"{case}","text":"marker-body"}}"#))
+            .send()
+    };
+
+    let new_id = || uuid::Uuid::new_v4().to_string();
+    let mut expected = std::collections::BTreeMap::new();
+    for (case, _, _, _, status) in &cases {
+        let id = new_id();
+        if *case == "left" {
+            let before = reached.load(std::sync::atomic::Ordering::SeqCst);
+            let at_the_backend = async {
+                while reached.load(std::sync::atomic::Ordering::SeqCst) == before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = send(case, CUSTOMER, &id) => panic!("answered before the caller left"),
+                _ = at_the_backend => {}
+            }
+        } else {
+            let response = send(case, CUSTOMER, &id).await.unwrap();
+            assert_eq!(response.status().as_u16(), *status, "{case}");
+            response.bytes().await.unwrap();
+        }
+        let completed = matches!(*case, "answered" | "unanswered" | "left");
+        expected.insert(
+            id,
+            if completed {
+                "request completed"
+            } else {
+                "request finished"
+            },
+        );
+    }
+    let refused = new_id();
+    let response = send("answered", "sk-live-marker-key", &refused)
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    expected.insert(refused, "request finished");
+    assert_eq!(usage_reports(&cloud, 2).await.len(), 2, "answered and left");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    binary.terminate().await;
+
+    let log = binary.log();
+    assert!(log.contains("\"level\":\"TRACE\""), "trace is on");
+    for secret in [
+        "marker-",
+        CUSTOMER,
+        "decider-secret",
+        "usage-secret",
+        "test-token",
+    ] {
+        let shown = log.lines().find(|line| line.contains(secret));
+        assert_eq!(shown, None, "{secret}");
+    }
+    let lines: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let mut left = std::collections::BTreeMap::new();
+    for line in &lines {
+        let message = line["fields"]["message"].as_str().unwrap_or_default();
+        if matches!(
+            message,
+            "request completed" | "request finished" | "request cancelled"
+        ) {
+            let id = line["fields"]["request_id"].as_str().unwrap().to_string();
+            if expected.contains_key(&id) {
+                left.entry(id).or_insert_with(Vec::new).push(message);
+            }
+        }
+    }
+    let one_each: std::collections::BTreeMap<_, _> = expected
+        .iter()
+        .map(|(id, line)| (id.clone(), vec![*line]))
+        .collect();
+    assert_eq!(left, one_each, "one line for each request");
+    // The exchange logs under its request, though it is a task of its own.
+    let silent: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["fields"]["message"] == "Decision backend did not answer")
+        .collect();
+    assert!(!silent.is_empty());
+    for line in silent {
+        let id = line["span"]["request_id"].as_str().unwrap_or_default();
+        assert!(expected.contains_key(id), "{line}");
+        // Not the error itself.
+        let fields: BTreeSet<&str> = line["fields"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            fields,
+            BTreeSet::from(["message", "is_timeout", "is_connect"])
+        );
+    }
+}
+
+/// The start of the process itself: what the list may ask for depends on the
+/// process's own variables.
+#[tokio::test]
+async fn the_binary_refuses_a_decision_backend_it_could_not_serve() {
+    let list = decision_list("https://decider.example", 1);
+    let cloud = ("CLOUD_API_URL", "http://127.0.0.1:8010");
+    let usage = ("CLOUD_API_USAGE_TOKEN", "usage-secret");
+    let sqs = [
+        ("VLLM_PROXY_USAGE_REPORT_TRANSPORT", "sqs"),
+        (
+            "VLLM_PROXY_USAGE_REPORT_SQS_URL",
+            "https://sqs.example/123/usage",
+        ),
+        ("VLLM_PROXY_USAGE_REPORT_SQS_REGION", "eu-west-1"),
+        ("VLLM_PROXY_AWS_CREDENTIALS_URL", "http://127.0.0.1:9911"),
+    ];
+    let token = |value: &'static str| ("VLLM_BACKEND_TOKEN_DECIDER", value);
+    let mut no_cloud = vec![token("decider-secret")];
+    no_cloud.extend(sqs);
+    for (env, expected) in [
+        (no_cloud, "`decide_batch` requires CLOUD_API_URL"),
+        (
+            vec![cloud, token("decider-secret")],
+            "`decide_batch` requires billing",
+        ),
+        // Not the gateway's own token, nor the one its usage reports carry.
+        (
+            vec![cloud, usage, token("test-token")],
+            "needs a backend token of its own",
+        ),
+        (
+            vec![cloud, usage, token("usage-secret")],
+            "needs a backend token of its own",
+        ),
+    ] {
+        let printed = refused_at_startup(&list, &env).await;
+        assert!(printed.contains(expected), "{printed}");
+        assert!(
+            !printed.contains("-secret") && !printed.contains("test-token"),
+            "{printed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_slow_upload_holds_no_place_in_flight() {
+    let cloud = cloud_api(CUSTOMER).await;
+    let backend = decision_backend(json_answer(200, answer(true, USAGE))).await;
+    let gateway = decision_gateway(&backend.uri(), &cloud, 1);
+    let stalled = Body::from_stream(futures_util::stream::pending::<
+        Result<bytes::Bytes, std::io::Error>,
+    >());
+    let app = gateway.app.clone();
+    let mut stalled = Box::pin(app.oneshot(decide(Some(CUSTOMER), stalled)));
+    let waited = tokio::time::timeout(Duration::from_millis(400), &mut stalled).await;
+    assert!(waited.is_err(), "it waits for its body");
+    assert_eq!(requests_to(&cloud, "/v1/check_api_key").await.len(), 1);
+    // The only place is still there for a request that has all of its body.
+    assert_eq!(send_batch(&gateway).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_single_model_process_has_no_decision_route() {
+    let backend = MockServer::start().await;
+    expect_untouched(&backend).await;
+    let gateway = start_single(
+        &[("MODEL_NAME", ALPHA), ("VLLM_BACKEND_URLS", &backend.uri())],
+        None,
+    );
+    for bearer in [None, Some("test-token"), Some(CUSTOMER)] {
+        let request = decide(bearer, BATCH);
+        let response = gateway.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{bearer:?}");
         let body = json_body(response).await;
-        assert_eq!(body["error"]["message"], "Endpoint not found", "{route}");
+        assert_eq!(body["error"]["message"], "Endpoint not found");
     }
     backend.verify().await;
 }
@@ -3990,6 +5118,25 @@ impl Binary {
         panic!("the binary did not come up: {last_log}");
     }
 
+    /// Send SIGTERM, and wait for a clean exit.
+    #[cfg(unix)]
+    async fn terminate(&mut self) {
+        let terminated = std::process::Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(terminated.success());
+        let mut exit = None;
+        for _ in 0..600 {
+            exit = self.child.try_wait().unwrap();
+            if exit.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(exit.expect("the process exits").success());
+    }
+
     fn log(&self) -> String {
         std::fs::read_to_string(self.log.path()).unwrap()
     }
@@ -4694,20 +5841,7 @@ async fn the_binary_waits_for_pending_usage_reports_at_shutdown_only_when_told_t
         let reports = requests_to_eventually(&cloud, "/v1/internal/usage", attempts).await;
         assert!(binary.logged(ACCEPTED).is_empty());
 
-        let terminated = std::process::Command::new("kill")
-            .args(["-TERM", &binary.child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(terminated.success());
-        let mut exit = None;
-        for _ in 0..600 {
-            exit = binary.child.try_wait().unwrap();
-            if exit.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(exit.expect("the process exits").success());
+        binary.terminate().await;
 
         let log = binary.log();
         let at = |message: &str| log.find(message);

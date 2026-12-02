@@ -217,6 +217,7 @@ fn single_model_state(process: model_list::Process<'_>) -> AppState {
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         usage_report_delivery: usage_report::UsageReportDelivery::new(config.usage_report.clone()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
         config,
     }
 }

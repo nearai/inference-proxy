@@ -311,6 +311,7 @@ fn build_gateway_with_state(mock_url: &str, options: GatewayOptions) -> (axum::R
         vllm_dp_affinity: Arc::new(vllm_dp_affinity::VllmDpAffinity::new(None, 1_200)),
         backend_affinity,
         admission,
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
     let rate_limit_state = rate_limit::RateLimitState {
         limiter: rate_limit::build_rate_limiter(100, 200),

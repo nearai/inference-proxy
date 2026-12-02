@@ -196,6 +196,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
         ohttp_gateway: None,
         ohttp_attestation_ed25519: None,
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(10000, 20000);

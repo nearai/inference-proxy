@@ -211,6 +211,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
         admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(1000, 2000);

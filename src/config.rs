@@ -1096,7 +1096,7 @@ pub struct Config {
     /// Per-tool-call timeout for the Brave HTTP request.
     pub web_context_search_timeout_secs: u64,
     /// Minimum E2EE protocol version accepted (`VLLM_PROXY_MIN_E2EE_VERSION`,
-    /// 1..=3, default 1).
+    /// 1..=4, default 1).
     pub min_e2ee_version: u8,
 }
 
@@ -1761,9 +1761,9 @@ impl Config {
             anyhow::bail!("STARTUP_CHECK_TIMEOUT_SECS must be greater than 0");
         }
 
-        if !matches!(config.min_e2ee_version, 1..=3) {
+        if !matches!(config.min_e2ee_version, 1..=4) {
             anyhow::bail!(
-                "VLLM_PROXY_MIN_E2EE_VERSION must be between 1 and 3 (got {})",
+                "VLLM_PROXY_MIN_E2EE_VERSION must be between 1 and 4 (got {})",
                 config.min_e2ee_version
             );
         }
@@ -4907,14 +4907,14 @@ mod tests {
             env::remove_var("VLLM_PROXY_MIN_E2EE_VERSION");
             assert_eq!(Config::from_env().unwrap().min_e2ee_version, 1);
 
-            for v in ["1", "2", "3"] {
+            for v in ["1", "2", "3", "4"] {
                 env::set_var("VLLM_PROXY_MIN_E2EE_VERSION", v);
                 assert_eq!(
                     Config::from_env().unwrap().min_e2ee_version,
                     v.parse::<u8>().unwrap()
                 );
             }
-            for bad in ["0", "4", "abc"] {
+            for bad in ["0", "5", "abc"] {
                 env::set_var("VLLM_PROXY_MIN_E2EE_VERSION", bad);
                 assert!(
                     Config::from_env().is_err(),

@@ -180,7 +180,7 @@ pub async fn run_chat_completion(
     // when this first call succeeds do we return 200 + spawn the loop.
     let first_request_body =
         serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
-    let first_response = match send_upstream(
+    let first_stream = match send_upstream(
         &state.backend_client,
         &upstream_url,
         first_request_body,
@@ -189,10 +189,10 @@ pub async fn run_chat_completion(
     .await
     {
         Ok(resp) => {
-            if let Some(ref enc) = replay_enc {
-                enc.commit_replay();
-            }
             if stream_end_transform.is_some() && !content_type_is_event_stream(resp.headers()) {
+                if let Some(ref enc) = replay_enc {
+                    enc.commit_replay();
+                }
                 return Err(AppError::UpstreamParsed {
                     status: StatusCode::BAD_GATEWAY,
                     message: "Upstream did not return text/event-stream for encrypted stream"
@@ -201,7 +201,24 @@ pub async fn run_chat_completion(
                 }
                 .for_encrypted_request(true));
             }
-            resp
+            // Peek the first SSE event before committing the replay nonce or
+            // returning HTTP 200 so immediate HTTP-200 queue-full rejections
+            // stay retryable with the same encrypted v4 envelope.
+            let wait = crate::proxy::FirstEvent::for_peek_ms(
+                state.config.stream_error_peek_ms,
+                stream_end_transform.is_some(),
+            );
+            crate::proxy::peek_first_sse_stream(
+                resp,
+                &upstream_url,
+                wait,
+                state.config.map_queue_full_to_429,
+                None,
+                Some(&tracing_ids),
+                replay_enc.as_ref(),
+            )
+            .await
+            .map_err(|err| err.for_encrypted_request(chunk_transform.is_some()))?
         }
         Err(err) => {
             if !err.is_guaranteed_pre_execution_failure() {
@@ -266,7 +283,7 @@ pub async fn run_chat_completion(
                 stream_idle_timeout_secs,
                 tracing_ids: &tracing_ids,
             },
-            first_response,
+            first_stream,
             &mut usage,
             &mut last_meta,
             &mut terminal_emitted,
@@ -552,7 +569,7 @@ struct LoopResult {
 
 async fn drive_loop(
     ctx: LoopCtx<'_>,
-    first_response: reqwest::Response,
+    first_stream: crate::proxy::UpstreamByteStream,
     usage: &mut UsageTally,
     last_meta: &mut crate::encryption::StreamEndMetadata,
     terminal_emitted: &mut bool,
@@ -564,10 +581,10 @@ async fn drive_loop(
     let mut iterations: u32 = 0;
     let terminated_by;
     let mut completed_cleanly = false;
-    // The iter-0 upstream Response is already in hand (see
+    // The iter-0 upstream stream is already opened and peeked (see
     // `run_chat_completion`); subsequent iterations build their own via
     // `send_upstream`.
-    let mut next_response: Option<reqwest::Response> = Some(first_response);
+    let mut next_stream: Option<crate::proxy::UpstreamByteStream> = Some(first_stream);
 
     loop {
         // Bail out early if the client has gone away — avoids issuing another
@@ -602,11 +619,11 @@ async fn drive_loop(
             break;
         }
 
-        // Acquire the upstream Response for this iteration. Iter 0 reuses
+        // Acquire the upstream stream for this iteration. Iter 0 reuses
         // the synchronous first call from `run_chat_completion`; iter 1+
         // sends now, racing the send against client disconnect.
-        let response = match next_response.take() {
-            Some(r) => r,
+        let byte_stream = match next_stream.take() {
+            Some(s) => s,
             None => {
                 let body = serde_json::to_vec(ctx.request_json)
                     .map_err(|e| AppError::Internal(e.into()))?;
@@ -636,7 +653,7 @@ async fn drive_loop(
                             terminated_by = "upstream_error";
                             break;
                         }
-                        r
+                        Box::pin(r.bytes_stream()) as crate::proxy::UpstreamByteStream
                     }
                     Err(AppError::Upstream { status, body }) => {
                         warn!(
@@ -724,7 +741,7 @@ async fn drive_loop(
                 tracing_ids: ctx.tracing_ids,
                 usage: &mut *usage,
             },
-            response,
+            byte_stream,
         )
         .await?;
         usage.finish_iteration();
@@ -1054,11 +1071,10 @@ struct IterOutcome {
 
 async fn run_iteration(
     ctx: IterCtx<'_>,
-    response: reqwest::Response,
+    mut byte_stream: crate::proxy::UpstreamByteStream,
 ) -> Result<IterOutcome, AppError> {
-    // The HTTP status was already checked by `send_upstream` before we
-    // reached this iteration. Here we only consume the response body.
-    let mut byte_stream = std::pin::pin!(response.bytes_stream());
+    // The HTTP status (and iter-0 first SSE event) was already checked before
+    // we reached this iteration. Here we only consume the response body.
     // Raw byte buffer — `from_utf8_lossy` on per-chunk slices would corrupt
     // multi-byte UTF-8 characters split across chunk boundaries (replacing
     // partial bytes with U+FFFD permanently). We hold raw bytes until a full

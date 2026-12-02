@@ -1428,7 +1428,10 @@ async fn v4_post_generation_503_in_json_mode_commits_replay_nonce() {
         )
         .await
         .unwrap();
-    assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // Generation already produced tokens and committed the replay nonce, so a
+    // subsequent upstream 503 must be downgraded to a non-retryable 502 (never
+    // a retryable 503 that could trigger re-execution on another proxy).
+    assert_eq!(r1.status(), StatusCode::BAD_GATEWAY);
 
     // Nonce must NOT have been released after generation already began.
     let r2 = app
@@ -2178,4 +2181,236 @@ async fn v4_stream_split_first_event_error_after_keepalive_releases_replay_nonce
     )
     .unwrap();
     assert_eq!(r3_json["error"]["code"], "e2ee_replay");
+}
+
+#[tokio::test]
+async fn v4_first_token_deadline_after_dispatch_returns_non_retryable_504_and_commits_nonce() {
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            // Delay past the first-token deadline so the streaming task has
+            // already been spawned and may have dispatched to the engine.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            (
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                )],
+                "data: [DONE]\n\n",
+            )
+                .into_response()
+        }),
+    );
+    let mock_url = spawn_mock_server(mock_router).await;
+    let server_signing = common::test_signing_pair();
+    let app = common::build_test_app(
+        &mock_url,
+        common::TestAppOptions {
+            first_token_deadline_ms: Some(40),
+            ..Default::default()
+        },
+    );
+
+    let algo = EncryptionAlgo::Ed25519;
+    let client = TestClientKeys::new(91);
+    let client_pub = client.canonical_pub(algo);
+    let server_pub = server_canonical_pub(&server_signing, algo);
+    let nonce = [0x91; 16];
+    let (enc, _) = encrypt_request_envelope_for_client(
+        &json!({
+            "model": "test-model",
+            "stream": true,
+            "messages": [{"role": "user", "content": "slow prefill"}]
+        }),
+        Endpoint::ChatCompletions,
+        "test-model",
+        true,
+        algo,
+        &server_pub,
+        &client_pub,
+        now_unix_secs(),
+        nonce,
+    )
+    .unwrap();
+    let req_bytes = serde_json::to_vec(
+        &json!({"model": "test-model", "stream": true, "encrypted_request": enc}),
+    )
+    .unwrap();
+
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(req_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    // Replay nonce must remain committed so retries cannot double-execute.
+    let r2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(req_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+    let r2_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r2_json["error"]["code"], "e2ee_replay");
+}
+
+#[tokio::test]
+async fn v4_web_context_search_first_event_503_releases_replay_nonce_for_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_bg = attempts.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let attempts = attempts_bg.clone();
+            async move {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                let sse = if n == 0 {
+                    "data: {\"error\":{\"message\":\"queue full\",\"type\":\"overloaded\",\"code\":503}}\n\n"
+                } else {
+                    concat!(
+                        "data: {\"id\":\"chatcmpl-ws-retry\",\"object\":\"chat.completion.chunk\",\"created\":1700000105,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"search ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                (
+                    StatusCode::OK,
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    sse,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let mock_url = spawn_mock_server(mock_router).await;
+    let server_signing = common::test_signing_pair();
+    let app = common::build_test_app(
+        &mock_url,
+        common::TestAppOptions {
+            web_context_search_url: Some(format!("{mock_url}/brave")),
+            web_context_search_api_key: Some("test-brave-key".to_string()),
+            ..Default::default()
+        },
+    );
+
+    let algo = EncryptionAlgo::Ed25519;
+    let client = TestClientKeys::new(92);
+    let client_pub = client.canonical_pub(algo);
+    let server_pub = server_canonical_pub(&server_signing, algo);
+    let req_nonce = [0x92; 16];
+    let (enc, req_secret) = encrypt_request_envelope_for_client(
+        &json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": [{"type": "web_context_search"}],
+            "messages": [{"role": "user", "content": "latest news"}]
+        }),
+        Endpoint::ChatCompletions,
+        "test-model",
+        true,
+        algo,
+        &server_pub,
+        &client_pub,
+        now_unix_secs(),
+        req_nonce,
+    )
+    .unwrap();
+    let body_bytes = serde_json::to_vec(
+        &json!({"model": "test-model", "stream": true, "encrypted_request": enc}),
+    )
+    .unwrap();
+
+    // Attempt 1: immediate HTTP-200 SSE queue-full 503 must surface as HTTP 503
+    // and release the replay nonce rather than becoming a committed abort.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(body_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Attempt 2 with identical encrypted envelope must succeed.
+    let r2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(body_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let r2_body = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let r2_lines: Vec<&str> = std::str::from_utf8(&r2_body)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: ").map(str::trim))
+        .collect();
+    assert!(r2_lines.len() >= 3);
+    let ev0: Value = serde_json::from_str(r2_lines[0]).unwrap();
+    let (dec0, _) = decrypt_response_payload_for_client(
+        ev0["encrypted_event"].as_str().unwrap(),
+        algo,
+        &req_secret,
+        &client_pub,
+        &req_nonce,
+        Endpoint::ChatCompletions,
+        true,
+        FrameKind::StreamEvent,
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(dec0["choices"][0]["delta"]["content"], "search ok");
 }

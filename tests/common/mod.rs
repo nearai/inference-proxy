@@ -16,6 +16,7 @@ pub(crate) struct TestAppOptions {
     pub(crate) min_e2ee_version: Option<u8>,
     pub(crate) web_context_search_url: Option<String>,
     pub(crate) web_context_search_api_key: Option<String>,
+    pub(crate) first_token_deadline_ms: Option<u64>,
 }
 
 pub(crate) fn test_signing_pair() -> signing::SigningPair {
@@ -121,7 +122,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         priority_size_tiers: None,
         stream_error_peek_ms: 0,
         stream_commit_ms: 0,
-        first_token_deadline_ms: 0,
+        first_token_deadline_ms: options.first_token_deadline_ms.unwrap_or(0),
         first_token_deadline_per_1k_tokens_ms: 0,
         first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),

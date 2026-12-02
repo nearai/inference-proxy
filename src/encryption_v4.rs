@@ -311,6 +311,16 @@ impl V4Session {
             }
         }
     }
+
+    /// Derive a per-request TEE-secret seed for fallback cache isolation when
+    /// no trusted gateway namespace header or client inner `cache_salt` is present.
+    pub fn cache_isolation_seed(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"nearai.inference-proxy.v4-cache-seed.v1");
+        hasher.update(self.request_shared_secret);
+        hasher.update(self.request_nonce);
+        hasher.finalize().into()
+    }
 }
 
 /// Compute the monotonic Padme bucket size for `len` bytes.

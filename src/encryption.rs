@@ -44,6 +44,11 @@ impl ActiveEncryption {
             v4.release_replay();
         }
     }
+
+    /// Derive a per-request TEE-secret cache-isolation seed when v4 is active.
+    pub fn v4_cache_isolation_seed(&self) -> Option<[u8; 32]> {
+        self.v4.as_ref().map(V4Session::cache_isolation_seed)
+    }
 }
 
 // ── Algorithm enum ──────────────────────────────────────────────────

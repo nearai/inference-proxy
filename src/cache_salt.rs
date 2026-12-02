@@ -44,6 +44,14 @@ const DOMAIN: &[u8] = b"nearai.inference-proxy.direct-cache-salt.v1";
 /// E2EE v4 inner client `cache_salt` that the gateway could not inspect.
 const GATEWAY_V4_DOMAIN: &[u8] = b"nearai.inference-proxy.gateway-v4-cache-salt.v1";
 
+/// Domain separation for E2EE v4 requests carrying an inner client `cache_salt`
+/// without a trusted gateway `X-NearAI-Cache-Salt` header.
+const V4_INNER_ONLY_DOMAIN: &[u8] = b"nearai.inference-proxy.v4-inner-cache-salt.v1";
+
+/// Domain separation for per-request TEE-derived fallback isolation when an
+/// E2EE v4 request has neither a gateway namespace header nor an inner salt.
+const V4_EPHEMERAL_DOMAIN: &[u8] = b"nearai.inference-proxy.v4-ephemeral-cache-salt.v1";
+
 /// Tags for the client's own value, so absent, a string and any other JSON
 /// value never hash alike.
 const CLIENT_ABSENT: u8 = 0;
@@ -64,26 +72,31 @@ pub fn apply(
     headers: &HeaderMap,
     auth: &RequireAuth,
 ) -> Result<(), AppError> {
-    apply_with_mode(request_json, headers, auth, false)
+    apply_with_mode(request_json, headers, auth, None)
 }
 
-/// Variant for E2EE v4 requests: when a trusted gateway supplies
-/// `X-NearAI-Cache-Salt` and the decrypted inner body also carries a client
-/// `cache_salt`, combine them deterministically inside the TEE so client cache
-/// partitions within the organization are preserved without cross-org leaks.
+/// Variant for E2EE v4 requests:
+/// - With `X-NearAI-Cache-Salt`: domain-separate the v4 namespace from
+///   plaintext/v3 traffic and combine deterministically with any decrypted
+///   inner client `cache_salt` so org prefix caching and client partitions are
+///   preserved without cross-org leaks.
+/// - Without `X-NearAI-Cache-Salt`: never leave the request in an unpartitioned
+///   shared cache; hash a supplied inner `cache_salt`, or derive a per-request
+///   TEE-secret namespace from `ephemeral_seed`.
 pub fn apply_for_e2ee_v4(
     request_json: &mut Value,
     headers: &HeaderMap,
     auth: &RequireAuth,
+    ephemeral_seed: Option<&[u8]>,
 ) -> Result<(), AppError> {
-    apply_with_mode(request_json, headers, auth, true)
+    apply_with_mode(request_json, headers, auth, Some(ephemeral_seed))
 }
 
 fn apply_with_mode(
     request_json: &mut Value,
     headers: &HeaderMap,
     auth: &RequireAuth,
-    combine_trusted_with_inner: bool,
+    v4_ephemeral_seed: Option<Option<&[u8]>>,
 ) -> Result<(), AppError> {
     // Pass through only when both trust signals agree; anything else is
     // treated as a direct caller.
@@ -102,13 +115,18 @@ fn apply_with_mode(
                     AppError::BadRequest("Invalid X-NearAI-Cache-Salt header".to_string())
                 })?;
             if let Some(body) = request_json.as_object_mut() {
-                let effective = if combine_trusted_with_inner {
-                    match body.get(CACHE_SALT_FIELD) {
-                        None | Some(Value::Null) => salt.to_string(),
-                        Some(client) => gateway_v4_cache_salt(salt, client),
-                    }
+                let effective = if v4_ephemeral_seed.is_some() {
+                    gateway_v4_cache_salt(salt, body.get(CACHE_SALT_FIELD))
                 } else {
                     salt.to_string()
+                };
+                body.insert(CACHE_SALT_FIELD.to_string(), Value::String(effective));
+            }
+        } else if let Some(ephemeral_seed) = v4_ephemeral_seed {
+            if let Some(body) = request_json.as_object_mut() {
+                let effective = match body.get(CACHE_SALT_FIELD) {
+                    None | Some(Value::Null) => v4_ephemeral_cache_salt(ephemeral_seed),
+                    Some(client) => v4_inner_only_cache_salt(client),
                 };
                 body.insert(CACHE_SALT_FIELD.to_string(), Value::String(effective));
             }
@@ -129,22 +147,46 @@ fn apply_with_mode(
     Ok(())
 }
 
-fn gateway_v4_cache_salt(gateway_salt: &str, client: &Value) -> String {
+fn gateway_v4_cache_salt(gateway_salt: &str, client: Option<&Value>) -> String {
     let mut hasher = Sha256::new();
     write_field(&mut hasher, GATEWAY_V4_DOMAIN);
     write_field(&mut hasher, gateway_salt.as_bytes());
-    match client {
-        Value::Null => hasher.update([CLIENT_ABSENT]),
-        Value::String(s) => {
-            hasher.update([CLIENT_STRING]);
-            write_field(&mut hasher, s.as_bytes());
-        }
-        other => {
-            hasher.update([CLIENT_OTHER_JSON]);
-            write_field(&mut hasher, other.to_string().as_bytes());
-        }
+    write_client_value(&mut hasher, client);
+    hex::encode(hasher.finalize())
+}
+
+fn v4_inner_only_cache_salt(client: &Value) -> String {
+    let mut hasher = Sha256::new();
+    write_field(&mut hasher, V4_INNER_ONLY_DOMAIN);
+    write_client_value(&mut hasher, Some(client));
+    hex::encode(hasher.finalize())
+}
+
+fn v4_ephemeral_cache_salt(ephemeral_seed: Option<&[u8]>) -> String {
+    let mut hasher = Sha256::new();
+    write_field(&mut hasher, V4_EPHEMERAL_DOMAIN);
+    if let Some(seed) = ephemeral_seed {
+        write_field(&mut hasher, seed);
+    } else {
+        let mut fallback = [0u8; 32];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut fallback);
+        write_field(&mut hasher, &fallback);
     }
     hex::encode(hasher.finalize())
+}
+
+fn write_client_value(hasher: &mut Sha256, client: Option<&Value>) {
+    match client {
+        None | Some(Value::Null) => hasher.update([CLIENT_ABSENT]),
+        Some(Value::String(s)) => {
+            hasher.update([CLIENT_STRING]);
+            write_field(hasher, s.as_bytes());
+        }
+        Some(other) => {
+            hasher.update([CLIENT_OTHER_JSON]);
+            write_field(hasher, other.to_string().as_bytes());
+        }
+    }
 }
 
 /// Hex SHA-256 over the domain, the organization, the workspace and the
@@ -155,17 +197,7 @@ pub fn direct_cache_salt(org: &str, workspace: &str, client: Option<&Value>) -> 
     write_field(&mut hasher, DOMAIN);
     write_field(&mut hasher, org.as_bytes());
     write_field(&mut hasher, workspace.as_bytes());
-    match client {
-        None | Some(Value::Null) => hasher.update([CLIENT_ABSENT]),
-        Some(Value::String(salt)) => {
-            hasher.update([CLIENT_STRING]);
-            write_field(&mut hasher, salt.as_bytes());
-        }
-        Some(other) => {
-            hasher.update([CLIENT_OTHER_JSON]);
-            write_field(&mut hasher, other.to_string().as_bytes());
-        }
-    }
+    write_client_value(&mut hasher, client);
     hex::encode(hasher.finalize())
 }
 
@@ -400,5 +432,55 @@ mod tests {
         let mut body = json!([1, 2]);
         apply(&mut body, &HeaderMap::new(), &direct(Some("o"), Some("w"))).unwrap();
         assert_eq!(body, json!([1, 2]));
+    }
+
+    #[test]
+    fn v4_with_header_domain_separates_and_combines_inner_salt() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_SALT_HEADER, "gateway-org-salt".parse().unwrap());
+        let seed_a = [0x11u8; 32];
+        let seed_b = [0x22u8; 32];
+
+        let mut no_inner_a = json!({"model": "m"});
+        let mut no_inner_b = json!({"model": "m"});
+        apply_for_e2ee_v4(&mut no_inner_a, &headers, &trusted(), Some(&seed_a)).unwrap();
+        apply_for_e2ee_v4(&mut no_inner_b, &headers, &trusted(), Some(&seed_b)).unwrap();
+        // Deterministic per org (preserves prefix caching) and distinct from
+        // raw plaintext/v3 gateway header value.
+        assert_eq!(no_inner_a[CACHE_SALT_FIELD], no_inner_b[CACHE_SALT_FIELD]);
+        assert_ne!(no_inner_a[CACHE_SALT_FIELD], "gateway-org-salt");
+
+        let mut with_inner = json!({"model": "m", "cache_salt": "session-1"});
+        apply_for_e2ee_v4(&mut with_inner, &headers, &trusted(), Some(&seed_a)).unwrap();
+        assert_ne!(with_inner[CACHE_SALT_FIELD], no_inner_a[CACHE_SALT_FIELD]);
+        assert_ne!(with_inner[CACHE_SALT_FIELD], "session-1");
+        assert_ne!(with_inner[CACHE_SALT_FIELD], "gateway-org-salt");
+    }
+
+    #[test]
+    fn v4_without_header_never_leaves_unpartitioned_cache() {
+        let headers = HeaderMap::new();
+        let seed_a = [0x33u8; 32];
+        let seed_b = [0x44u8; 32];
+
+        let mut no_inner_a = json!({"model": "m"});
+        let mut no_inner_b = json!({"model": "m"});
+        apply_for_e2ee_v4(&mut no_inner_a, &headers, &trusted(), Some(&seed_a)).unwrap();
+        apply_for_e2ee_v4(&mut no_inner_b, &headers, &trusted(), Some(&seed_b)).unwrap();
+        let salt_a = no_inner_a[CACHE_SALT_FIELD].as_str().unwrap();
+        let salt_b = no_inner_b[CACHE_SALT_FIELD].as_str().unwrap();
+        assert_eq!(salt_a.len(), 64);
+        assert_ne!(salt_a, salt_b);
+
+        let mut with_inner_a = json!({"model": "m", "cache_salt": "client-secret"});
+        let mut with_inner_b = json!({"model": "m", "cache_salt": "client-secret"});
+        apply_for_e2ee_v4(&mut with_inner_a, &headers, &trusted(), Some(&seed_a)).unwrap();
+        apply_for_e2ee_v4(&mut with_inner_b, &headers, &trusted(), Some(&seed_b)).unwrap();
+        assert_eq!(
+            with_inner_a[CACHE_SALT_FIELD],
+            with_inner_b[CACHE_SALT_FIELD]
+        );
+        assert_ne!(with_inner_a[CACHE_SALT_FIELD], "client-secret");
+        assert_ne!(with_inner_a[CACHE_SALT_FIELD], salt_a);
     }
 }

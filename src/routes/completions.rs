@@ -142,7 +142,15 @@ async fn completions_post_decrypt(
     );
     // Engine prompt-cache namespace; see the chat route.
     if is_v4 {
-        crate::cache_salt::apply_for_e2ee_v4(&mut request_json, &headers, &auth)?;
+        let seed = active_enc
+            .as_ref()
+            .and_then(encryption::ActiveEncryption::v4_cache_isolation_seed);
+        crate::cache_salt::apply_for_e2ee_v4(
+            &mut request_json,
+            &headers,
+            &auth,
+            seed.as_ref().map(|s| s.as_slice()),
+        )?;
     } else {
         crate::cache_salt::apply(&mut request_json, &headers, &auth)?;
     }

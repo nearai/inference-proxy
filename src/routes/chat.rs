@@ -80,20 +80,17 @@ async fn serve(
     let model = crate::model_list::model_for(&state, &request_json)?;
     *counted_as = ModelRequest::of(model.label, ROUTE_CHAT_COMPLETIONS);
 
-    // Extract encryption context from headers and enforce configured floor.
     let enc_ctx = encryption::extract_encryption_context_with_min_version(
         &headers,
         state.config.min_e2ee_version,
     )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
-    // Request hash for signing: always SHA-256 of the exact wire body received
-    // by this proxy. Caller-supplied X-Request-Hash headers are never honored.
+    // Always hash the exact wire bytes received by this proxy.
     let request_hash = resolve_request_hash_for_signing(&request_body);
 
-    // Reject legacy field-level E2EE (v1-v3) combined with server-side
-    // web_context_search before decrypting any fields, since legacy E2EE does
-    // not authenticate the tools array against the client's prompt.
+    // Reject legacy field-level E2EE (v1-v3) with web_context_search before
+    // decryption; v1-v3 does not authenticate the tools array.
     if enc_ctx.as_ref().is_some_and(|c| c.version < 4)
         && agent_loop::is_web_context_search_request(&request_json)
     {
@@ -102,9 +99,8 @@ async fn serve(
         ));
     }
 
-    // Decrypt request payload before mutating proxy-controlled fields so v4
-    // outer allowlist validation sees the raw outer envelope and post-decrypt
-    // sanitization covers the decrypted inner JSON.
+    // Decrypt before mutating proxy-controlled fields so v4 outer allowlist
+    // validation sees the raw envelope and sanitization covers the inner JSON.
     let active_enc = match enc_ctx {
         Some(ctx) => Some(encryption::decrypt_request(
             &mut request_json,

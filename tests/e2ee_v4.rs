@@ -232,7 +232,7 @@ async fn chat_non_streaming_v4_round_trip_and_signature_for_both_suites() {
         let resp_hash = sha256_hex(&resp_bytes);
         let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
 
-        // Option A: outer body has ONLY typed metadata + encrypted_response (NO plaintext choices).
+        // Outer body carries only typed metadata + encrypted_response.
         assert!(resp_json.get("choices").is_none());
         assert!(resp_json["usage"].get("leaked_internal_field").is_none());
         assert_eq!(resp_json["usage"]["total_tokens"], 18);
@@ -1903,4 +1903,279 @@ async fn v4_sanitizes_inner_options_and_enforces_tee_contracts() {
         .await
         .unwrap();
     assert_eq!(sc_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn v4_stream_batch_transform_error_preserves_preceding_sequence_before_abort() {
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            // Single HTTP chunk with one valid SSE event followed by malformed JSON.
+            let body = concat!(
+                "data: {\"id\":\"chatcmpl-batch\",\"object\":\"chat.completion.chunk\",\"created\":1700000100,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n",
+                "data: {not valid json\n\n"
+            );
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+        }),
+    );
+
+    let mock_url = spawn_mock_server(mock_router).await;
+    let server_signing = common::test_signing_pair();
+    let app = common::build_test_app(&mock_url, common::TestAppOptions::default());
+
+    let algo = EncryptionAlgo::Ed25519;
+    let client = TestClientKeys::new(91);
+    let client_pub = client.canonical_pub(algo);
+    let server_pub = server_canonical_pub(&server_signing, algo);
+    let req_nonce = [0x91; 16];
+
+    let (enc_req, req_secret) = encrypt_request_envelope_for_client(
+        &json!({"model": "test-model", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+        Endpoint::ChatCompletions,
+        "test-model",
+        true,
+        algo,
+        &server_pub,
+        &client_pub,
+        now_unix_secs(),
+        req_nonce,
+    )
+    .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "test-model",
+                        "stream": true,
+                        "encrypted_request": enc_req
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body_text = std::str::from_utf8(&body_bytes).unwrap();
+    let data_lines: Vec<&str> = body_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: ").map(str::trim))
+        .collect();
+    assert_eq!(
+        data_lines.len(),
+        3,
+        "expected event 0, abort 1, [DONE]: {body_text}"
+    );
+    assert_eq!(data_lines[2], "[DONE]");
+
+    let ev0: Value = serde_json::from_str(data_lines[0]).unwrap();
+    let (dec0, salt0) = decrypt_response_payload_for_client(
+        ev0["encrypted_event"].as_str().unwrap(),
+        algo,
+        &req_secret,
+        &client_pub,
+        &req_nonce,
+        Endpoint::ChatCompletions,
+        true,
+        FrameKind::StreamEvent,
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(dec0["choices"][0]["delta"]["content"], "hello");
+
+    let abort_ev: Value = serde_json::from_str(data_lines[1]).unwrap();
+    let (dec_abort, salt1) = decrypt_response_payload_for_client(
+        abort_ev["encrypted_abort"].as_str().unwrap(),
+        algo,
+        &req_secret,
+        &client_pub,
+        &req_nonce,
+        Endpoint::ChatCompletions,
+        true,
+        FrameKind::StreamAbort,
+        1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(salt0, salt1);
+    assert_eq!(dec_abort["chunk_count"], 1);
+    assert_eq!(dec_abort["error"]["code"], 502);
+}
+
+#[tokio::test]
+async fn v4_stream_split_first_event_error_after_keepalive_releases_replay_nonce() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_ref = attempts.clone();
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let attempts = attempts_ref.clone();
+            async move {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Deliver a keepalive followed by an admission 503 split across chunks.
+                    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
+                        Ok(axum::body::Bytes::from_static(b": keepalive\n\n")),
+                        Ok(axum::body::Bytes::from_static(b"data: {\"error\":")),
+                        Ok(axum::body::Bytes::from_static(
+                            b"{\"message\":\"Queue full\",\"type\":\"server_error\",\"code\":503}}\n\n",
+                        )),
+                    ];
+                    let stream = futures_util::stream::unfold(chunks.into_iter(), |mut iter| async move {
+                        let item = iter.next()?;
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                        Some((item, iter))
+                    });
+                    return (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(stream),
+                    )
+                        .into_response();
+                }
+
+                let ok_sse = concat!(
+                    "data: {\"id\":\"chatcmpl-retry-ok\",\"object\":\"chat.completion.chunk\",\"created\":1700000101,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    ok_sse,
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let mock_url = spawn_mock_server(mock_router).await;
+    let server_signing = common::test_signing_pair();
+    let app = common::build_test_app(&mock_url, common::TestAppOptions::default());
+
+    let algo = EncryptionAlgo::Ed25519;
+    let client = TestClientKeys::new(92);
+    let client_pub = client.canonical_pub(algo);
+    let server_pub = server_canonical_pub(&server_signing, algo);
+    let req_nonce = [0x92; 16];
+
+    let (enc_req, req_secret) = encrypt_request_envelope_for_client(
+        &json!({"model": "test-model", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+        Endpoint::ChatCompletions,
+        "test-model",
+        true,
+        algo,
+        &server_pub,
+        &client_pub,
+        now_unix_secs(),
+        req_nonce,
+    )
+    .unwrap();
+    let body_bytes = serde_json::to_vec(&json!({
+        "model": "test-model",
+        "stream": true,
+        "encrypted_request": enc_req
+    }))
+    .unwrap();
+
+    // Attempt 1: split 503 after keepalive -> HTTP 503 and nonce released.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(body_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Attempt 2: retrying the exact same encrypted request must succeed.
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(body_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let r2_body = axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let r2_lines: Vec<&str> = std::str::from_utf8(&r2_body)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: ").map(str::trim))
+        .collect();
+    assert_eq!(r2_lines.len(), 3);
+    let ev0: Value = serde_json::from_str(r2_lines[0]).unwrap();
+    let (dec0, _) = decrypt_response_payload_for_client(
+        ev0["encrypted_event"].as_str().unwrap(),
+        algo,
+        &req_secret,
+        &client_pub,
+        &req_nonce,
+        Endpoint::ChatCompletions,
+        true,
+        FrameKind::StreamEvent,
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(dec0["choices"][0]["delta"]["content"], "ok");
+
+    // Attempt 3: nonce is now permanently committed -> e2ee_replay.
+    let r3 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", hex::encode(&client_pub))
+                .header("x-encryption-version", "4")
+                .body(Body::from(body_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::BAD_REQUEST);
+    let r3_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(r3.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r3_json["error"]["code"], "e2ee_replay");
 }

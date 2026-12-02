@@ -53,8 +53,8 @@ frame = 0x04
   pre-execution failures (admission, placement, connect refusal, or upstream
   4xx/429/503 before any generation starts, including first-event streaming
   rejections) so retries succeed. Once dispatch/generation succeeds or fails
-  ambiguously, the nonce stays committed. Per-process replay protection does not
-  span multiple replicas sharing a KMS key until per-instance ephemeral keys ship.
+  ambiguously, the nonce stays committed. Replay deduplication is per proxy
+  process and does not span replicas sharing a KMS key.
 - On every supported endpoint, the decrypted inner JSON's `model` must match the
   outer envelope `model`. On endpoints that accept `stream`, the decrypted inner
   JSON's `stream` (default `false`) must also match the outer envelope `stream`
@@ -78,9 +78,9 @@ Request AAD = UTF8("nearai-e2ee-request-v4")
 
 ### Response key derivation, framing, padding, and AAD
 
-Instead of per-chunk public-key ECDH, each v4 response execution generates a
-fresh 16-byte `response_salt` inside the model TEE and derives one 32-byte
-symmetric key from the request's 32-byte ECDH shared secret:
+For each v4 response execution, the model TEE generates a fresh 16-byte
+`response_salt` and derives one 32-byte symmetric key from the request's
+32-byte ECDH shared secret:
 
 ```text
 resp_key_info = UTF8("nearai-e2ee-response-key-v4")

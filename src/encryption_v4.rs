@@ -1,6 +1,6 @@
 //! E2EE protocol Version 4: whole-body Padme-padded authenticated request
-//! envelopes and Option A whole-response / whole-event authenticated frames
-//! keyed from the request's ECDH shared secret and a per-run response salt.
+//! envelopes and whole-response / whole-event authenticated frames keyed from
+//! the request's ECDH shared secret and a per-run response salt.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -441,7 +441,7 @@ pub fn derive_response_key(
     Ok(key)
 }
 
-/// Build the canonical Option A E2EE v4 response AAD:
+/// Build the canonical E2EE v4 response AAD:
 /// `UTF8("nearai-e2ee-response-v4") || suite_id || canonical_reply_pub || 0x00 || request_nonce_16 || 0x00 || response_salt_16 || 0x00 || endpoint_path || 0x00 || outer_stream_u8 || 0x00 || frame_kind_u8 || 0x00 || chunk_seq_u64_be || is_final_u8`
 #[allow(clippy::too_many_arguments)]
 pub fn build_response_aad(
@@ -667,7 +667,6 @@ pub(crate) fn decrypt_request_envelope_at(
 
     let (client_unix_secs, request_nonce, inner_bytes) = unpad_request_frame(&frame)?;
 
-    // Timestamp freshness (+/- 300 s inclusive).
     let skew = now_secs.abs_diff(client_unix_secs);
     if skew > E2EE_V4_MAX_CLOCK_SKEW_SECS {
         return Err(AppError::BadRequest(
@@ -675,7 +674,6 @@ pub(crate) fn decrypt_request_envelope_at(
         ));
     }
 
-    // Reserve (canonical_reply_key, request_nonce) atomically.
     let canonical_reply_key = ctx.canonical_reply_key()?;
     let replay_guard = replay_cache.reserve(&canonical_reply_key, &request_nonce)?;
 
@@ -689,7 +687,6 @@ pub(crate) fn decrypt_request_envelope_at(
         }
     };
 
-    // Inner `model` must match outer `model`.
     let inner_model = inner_json.get("model").and_then(Value::as_str);
     if inner_model != Some(outer_model.as_str()) {
         replay_guard.release();
@@ -698,9 +695,7 @@ pub(crate) fn decrypt_request_envelope_at(
         ));
     }
 
-    // Reject body-level `auto_redact` opt-in inside E2EE v4 payloads immediately
-    // after decryption so an upstream engine cannot silently ignore it and run
-    // inference without the caller's requested redaction.
+    // Reject inner `auto_redact` before upstream engines can silently ignore it.
     if is_enabled_auto_redact(inner_json.get("auto_redact")) {
         replay_guard.release();
         return Err(AppError::BadRequest(
@@ -708,7 +703,6 @@ pub(crate) fn decrypt_request_envelope_at(
         ));
     }
 
-    // On stream-capable endpoints, inner `stream` (default false) must match outer `stream`.
     if endpoint_allows_stream(endpoint) {
         let inner_stream = match inner_json.get("stream") {
             None | Some(Value::Null) => false,
@@ -939,8 +933,7 @@ fn build_outer_metadata(source: &Map<String, Value>, endpoint: Endpoint) -> Map<
     outer
 }
 
-/// Encrypt a complete non-streaming JSON response (all 6 supported endpoints)
-/// into Option A `{ ...typed_outer_meta, "encrypted_response": hex }`.
+/// Encrypt a non-streaming JSON response into `{ ...typed_outer_meta, "encrypted_response": hex }`.
 fn encrypt_json_response(state: &V4ResponseState, value: &mut Value) -> Result<(), AppError> {
     let obj = value
         .as_object_mut()
@@ -1033,8 +1026,7 @@ fn encrypt_json_response(state: &V4ResponseState, value: &mut Value) -> Result<(
     Ok(())
 }
 
-/// Encrypt one SSE chunk JSON object into Option A
-/// `{ ...typed_outer_meta, "encrypted_event": hex }`.
+/// Encrypt one SSE chunk JSON object into `{ ...typed_outer_meta, "encrypted_event": hex }`.
 fn encrypt_sse_event(state: &V4ResponseState, value: &mut Value) -> Result<(), AppError> {
     let obj = value.as_object().ok_or_else(|| AppError::UpstreamParsed {
         status: axum::http::StatusCode::BAD_GATEWAY,
@@ -1043,8 +1035,9 @@ fn encrypt_sse_event(state: &V4ResponseState, value: &mut Value) -> Result<(), A
     })?;
 
     let mut outer = build_outer_metadata(obj, state.endpoint);
-    let seq = state.next_chunk_seq.fetch_add(1, Ordering::Relaxed);
+    let seq = state.next_chunk_seq.load(Ordering::Relaxed);
     let encrypted_event = state.encrypt_frame(value, FrameKind::StreamEvent, seq, false)?;
+    state.next_chunk_seq.store(seq + 1, Ordering::Relaxed);
     outer.insert(
         "encrypted_event".to_string(),
         Value::String(encrypted_event),
@@ -1053,15 +1046,12 @@ fn encrypt_sse_event(state: &V4ResponseState, value: &mut Value) -> Result<(), A
     Ok(())
 }
 
-/// Build the authenticated terminal `encrypted_end` SSE JSON event emitted
-/// immediately before `data: [DONE]`, committing to `{"chunk_count": N}`.
-fn build_stream_end_frame(
+fn build_terminal_outer_object(
     state: &V4ResponseState,
     meta: &StreamEndMetadata,
-) -> Result<Value, AppError> {
-    let seq = state.next_chunk_seq.fetch_add(1, Ordering::Relaxed);
-    let payload = serde_json::json!({ "chunk_count": seq });
-    let encrypted_end = state.encrypt_frame(&payload, FrameKind::StreamEnd, seq, true)?;
+    field_name: &str,
+    ciphertext: String,
+) -> Value {
     let mut obj = Map::new();
     if let Some(ref id) = meta.id {
         obj.insert("id".to_string(), Value::String(id.clone()));
@@ -1080,8 +1070,26 @@ fn build_stream_end_frame(
     if let Some(ref model) = meta.model {
         obj.insert("model".to_string(), Value::String(model.clone()));
     }
-    obj.insert("encrypted_end".to_string(), Value::String(encrypted_end));
-    Ok(Value::Object(obj))
+    obj.insert(field_name.to_string(), Value::String(ciphertext));
+    Value::Object(obj)
+}
+
+/// Build the authenticated terminal `encrypted_end` SSE JSON event emitted
+/// immediately before `data: [DONE]`, committing to `{"chunk_count": N}`.
+fn build_stream_end_frame(
+    state: &V4ResponseState,
+    meta: &StreamEndMetadata,
+) -> Result<Value, AppError> {
+    let seq = state.next_chunk_seq.load(Ordering::Relaxed);
+    let payload = serde_json::json!({ "chunk_count": seq });
+    let encrypted_end = state.encrypt_frame(&payload, FrameKind::StreamEnd, seq, true)?;
+    state.next_chunk_seq.store(seq + 1, Ordering::Relaxed);
+    Ok(build_terminal_outer_object(
+        state,
+        meta,
+        "encrypted_end",
+        encrypted_end,
+    ))
 }
 
 /// Build an authenticated terminal `encrypted_abort` SSE JSON event emitted on
@@ -1093,7 +1101,7 @@ fn build_stream_abort_frame(
     status_code: Option<u16>,
     error_type: &str,
 ) -> Result<Value, AppError> {
-    let seq = state.next_chunk_seq.fetch_add(1, Ordering::Relaxed);
+    let seq = state.next_chunk_seq.load(Ordering::Relaxed);
     let safe_type = crate::error::safe_upstream_error_type(error_type);
     let payload = serde_json::json!({
         "chunk_count": seq,
@@ -1104,29 +1112,13 @@ fn build_stream_abort_frame(
         }
     });
     let encrypted_abort = state.encrypt_frame(&payload, FrameKind::StreamAbort, seq, true)?;
-    let mut obj = Map::new();
-    if let Some(ref id) = meta.id {
-        obj.insert("id".to_string(), Value::String(id.clone()));
-    }
-    obj.insert(
-        "object".to_string(),
-        Value::String(
-            meta.object
-                .clone()
-                .unwrap_or_else(|| default_stream_object(state.endpoint).to_string()),
-        ),
-    );
-    if let Some(created) = meta.created {
-        obj.insert("created".to_string(), Value::from(created));
-    }
-    if let Some(ref model) = meta.model {
-        obj.insert("model".to_string(), Value::String(model.clone()));
-    }
-    obj.insert(
-        "encrypted_abort".to_string(),
-        Value::String(encrypted_abort),
-    );
-    Ok(Value::Object(obj))
+    state.next_chunk_seq.store(seq + 1, Ordering::Relaxed);
+    Ok(build_terminal_outer_object(
+        state,
+        meta,
+        "encrypted_abort",
+        encrypted_abort,
+    ))
 }
 
 /// Build the one-shot non-streaming E2EE v4 response transform.
@@ -1307,8 +1299,8 @@ pub fn encrypt_request_envelope_for_client(
     Ok((hex::encode(blob), shared_secret))
 }
 
-/// Client-side helper for decrypting an Option A E2EE v4 response frame,
-/// returning `(decrypted_json, response_salt)`.
+/// Client-side helper for decrypting an E2EE v4 response frame, returning
+/// `(decrypted_json, response_salt)`.
 #[allow(clippy::too_many_arguments)]
 pub fn decrypt_response_payload_for_client(
     encrypted_hex: &str,
@@ -1551,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_language_python_option_a_vectors_verify() {
+    fn cross_language_v4_vectors_verify() {
         let raw = include_str!("../tests/fixtures/e2ee-v4.json");
         let fixture: Value = serde_json::from_str(raw).unwrap();
 

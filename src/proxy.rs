@@ -304,6 +304,49 @@ fn is_pre_execution_upstream_status(status: StatusCode) -> bool {
         || status.is_client_error()
 }
 
+/// Maximum bytes buffered while peeking the first complete SSE event.
+const MAX_FIRST_EVENT_PEEK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstEventPeekStatus {
+    NeedMore,
+    CompleteDataLine,
+    CompleteNonDataLine,
+}
+
+fn is_sse_preamble_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with(':')
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("id:")
+        || trimmed.starts_with("retry:")
+}
+
+fn first_sse_event_peek_status(buf: &[u8]) -> FirstEventPeekStatus {
+    let mut offset = 0;
+    while let Some(rel_nl) = buf[offset..].iter().position(|&b| b == b'\n') {
+        let line_end = offset + rel_nl;
+        let line_bytes = &buf[offset..line_end];
+        offset = line_end + 1;
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            return FirstEventPeekStatus::CompleteNonDataLine;
+        };
+        let trimmed = line.trim_end_matches('\r');
+        if is_sse_preamble_line(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("data:") {
+            return FirstEventPeekStatus::CompleteDataLine;
+        }
+        return FirstEventPeekStatus::CompleteNonDataLine;
+    }
+    if buf.len() >= MAX_FIRST_EVENT_PEEK_BYTES {
+        FirstEventPeekStatus::CompleteNonDataLine
+    } else {
+        FirstEventPeekStatus::NeedMore
+    }
+}
+
 /// If `chunk` begins with an SSE `data:` event whose payload carries an
 /// error (`{"error": ...}` or `{"object": "error", ...}`), return that error
 /// object. Used by the bounded first-event peek in `proxy_streaming_request`:
@@ -315,7 +358,7 @@ pub(crate) fn first_sse_error_event(chunk: &[u8]) -> Option<serde_json::Value> {
     let first_data = text
         .lines()
         .map(str::trim_end)
-        .find(|line| !line.is_empty() && !line.starts_with(':'))?;
+        .find(|line| !is_sse_preamble_line(line))?;
     let payload = first_data.strip_prefix("data:")?.trim();
     let event: serde_json::Value = serde_json::from_str(payload).ok()?;
     extract_json_error(&event)
@@ -2226,8 +2269,13 @@ async fn proxy_json_request_inner(
             // The whole completion arrived at once: that is its generation start.
             permit.observe_generation_started();
         }
-        // Generate an ID if not present.
-        if data.get("id").and_then(|v| v.as_str()).is_none() {
+        // Generate an ID if not present or blank.
+        if data
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
             let id = format!(
                 "{}-{}",
                 opts.id_prefix,
@@ -2967,79 +3015,105 @@ async fn open_upstream_stream(
     }
 
     let mut byte_stream = response.bytes_stream();
-    let mut first_chunk: Option<Bytes> = None;
+    let mut peeked_chunks: Vec<Bytes> = Vec::new();
     if let Some(wait) = FirstEvent::wait_for(opts) {
         use futures_util::StreamExt;
-        let first_event = match wait {
-            FirstEvent::Peek(bound) => tokio::time::timeout(bound, byte_stream.next()).await,
-            FirstEvent::Deadline => Ok(byte_stream.next().await),
+        let deadline = match wait {
+            FirstEvent::Peek(bound) => Some(tokio::time::Instant::now() + bound),
+            FirstEvent::Deadline => None,
         };
-        match first_event {
-            Ok(Some(Ok(chunk))) => {
-                if let Some(err) = first_sse_error_event(&chunk) {
-                    let code = err
-                        .get("code")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|c| u16::try_from(c).ok())
-                        .filter(|c| (400..600).contains(c))
-                        .unwrap_or(502);
-                    let body = Bytes::from(
-                        serde_json::to_vec(&serde_json::json!({ "error": err }))
-                            .map_err(|e| AppError::Internal(e.into()))?,
-                    );
-                    let info = log_upstream_error(
-                        reqwest::StatusCode::from_u16(code)
-                            .unwrap_or(reqwest::StatusCode::BAD_GATEWAY),
-                        url,
-                        &body,
-                        opts.tracing_ids.as_ref(),
-                    );
-                    note_engine_error(
-                        opts.admission.as_ref(),
-                        info.as_ref().map(|i| i.message.as_str()),
-                        Some(code),
-                        info.as_ref().map(|i| i.error_type.as_str()),
-                    );
-                    metrics::counter!("upstream_stream_first_event_errors_total").increment(1);
-                    let effective =
-                        effective_error_status(code, info.as_ref(), opts.map_queue_full_to_429);
-                    if !is_pre_execution_upstream_status(effective) {
-                        if let Some(ref enc) = opts.replay_enc {
-                            enc.commit_replay();
-                        }
+        let mut peek_buf: Vec<u8> = Vec::new();
+        let mut saw_stream_error = false;
+        let mut saw_empty_eof = false;
+
+        loop {
+            let next_chunk = match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, byte_stream.next()).await,
+                None => Ok(byte_stream.next().await),
+            };
+            match next_chunk {
+                Ok(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
                     }
-                    return Err(AppError::Upstream {
-                        status: effective,
-                        body,
-                    });
+                    peeked_chunks.push(chunk.clone());
+                    peek_buf.extend_from_slice(&chunk);
+                    if first_sse_event_peek_status(&peek_buf) != FirstEventPeekStatus::NeedMore {
+                        break;
+                    }
                 }
-                first_chunk = Some(chunk);
+                Ok(Some(Err(_))) => {
+                    saw_stream_error = true;
+                    break;
+                }
+                Ok(None) => {
+                    saw_empty_eof = peeked_chunks.is_empty();
+                    break;
+                }
+                Err(_elapsed) => break,
             }
-            Ok(Some(Err(_))) => {
+        }
+
+        if let Some(err) = first_sse_error_event(&peek_buf) {
+            let code = err
+                .get("code")
+                .and_then(|v| v.as_u64())
+                .and_then(|c| u16::try_from(c).ok())
+                .filter(|c| (400..600).contains(c))
+                .unwrap_or(502);
+            let body = Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "error": err }))
+                    .map_err(|e| AppError::Internal(e.into()))?,
+            );
+            let info = log_upstream_error(
+                reqwest::StatusCode::from_u16(code).unwrap_or(reqwest::StatusCode::BAD_GATEWAY),
+                url,
+                &body,
+                opts.tracing_ids.as_ref(),
+            );
+            note_engine_error(
+                opts.admission.as_ref(),
+                info.as_ref().map(|i| i.message.as_str()),
+                Some(code),
+                info.as_ref().map(|i| i.error_type.as_str()),
+            );
+            metrics::counter!("upstream_stream_first_event_errors_total").increment(1);
+            let effective = effective_error_status(code, info.as_ref(), opts.map_queue_full_to_429);
+            if !is_pre_execution_upstream_status(effective) {
                 if let Some(ref enc) = opts.replay_enc {
                     enc.commit_replay();
                 }
-                warn!(
-                    error_kind = "upstream_read",
-                    "Upstream stream failed before its first event"
-                );
-                return Err(AppError::UpstreamParsed {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "Upstream response stream failed before completion".to_string(),
-                    error_type: "upstream_stream_incomplete".to_string(),
-                });
             }
-            Ok(None) => {
-                if let Some(ref enc) = opts.replay_enc {
-                    enc.commit_replay();
-                }
-                return Err(AppError::UpstreamParsed {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "Upstream response stream ended before completion".to_string(),
-                    error_type: "upstream_stream_incomplete".to_string(),
-                });
+            return Err(AppError::Upstream {
+                status: effective,
+                body,
+            });
+        }
+
+        if saw_stream_error {
+            if let Some(ref enc) = opts.replay_enc {
+                enc.commit_replay();
             }
-            Err(_elapsed) => {}
+            warn!(
+                error_kind = "upstream_read",
+                "Upstream stream failed before its first event"
+            );
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Upstream response stream failed before completion".to_string(),
+                error_type: "upstream_stream_incomplete".to_string(),
+            });
+        }
+
+        if saw_empty_eof {
+            if let Some(ref enc) = opts.replay_enc {
+                enc.commit_replay();
+            }
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Upstream response stream ended before completion".to_string(),
+                error_type: "upstream_stream_incomplete".to_string(),
+            });
         }
     }
 
@@ -3049,9 +3123,9 @@ async fn open_upstream_stream(
         enc.commit_replay();
     }
 
-    // Re-attach the peeked chunk so the pump sees the complete stream.
+    // Re-attach peeked chunks so the pump sees the complete stream.
     Ok(Box::pin(futures_util::stream::StreamExt::chain(
-        futures_util::stream::iter(first_chunk.map(Ok)),
+        futures_util::stream::iter(peeked_chunks.into_iter().map(Ok)),
         byte_stream,
     )))
 }
@@ -3417,19 +3491,43 @@ async fn proxy_streaming_request_inner(
                             // what the client actually receives for signatures.
                             let to_send = match transformer.process_chunk(&chunk) {
                                 Ok(transformed) => transformed,
-                                Err(_) => {
+                                Err(err) => {
                                     error!(error_kind = "transform", "Stream transform failed");
                                     upstream_error = true;
                                     incomplete_reason = Some("transform_error");
-                                    if let Some(abort_bytes) =
-                                        transformer.emit_abort_bytes(Some(502), "upstream_error")
-                                    {
-                                        hasher.update(&abort_bytes);
-                                        let _ = tx.send(Ok(abort_bytes)).await;
+                                    if transformer.is_v4() {
+                                        if !err.emitted.is_empty() {
+                                            let mut prefix = err.emitted.to_vec();
+                                            if !prefix.ends_with(b"\n\n")
+                                                && !prefix.ends_with(b"\r\n\r\n")
+                                            {
+                                                if prefix.ends_with(b"\r\n") {
+                                                    prefix.extend_from_slice(b"\r\n");
+                                                } else if prefix.ends_with(b"\n") {
+                                                    prefix.push(b'\n');
+                                                } else {
+                                                    prefix.extend_from_slice(b"\n\n");
+                                                }
+                                            }
+                                            let prefix = Bytes::from(prefix);
+                                            hasher.update(&prefix);
+                                            if tx.send(Ok(prefix)).await.is_err() {
+                                                downstream_closed = true;
+                                                break;
+                                            }
+                                        }
+                                        if let Some(abort_bytes) =
+                                            transformer.emit_abort_bytes(Some(502), "upstream_error")
+                                        {
+                                            hasher.update(&abort_bytes);
+                                            let _ = tx.send(Ok(abort_bytes)).await;
+                                        }
                                     } else {
-                                        let _ = tx.send(Err(std::io::Error::other(
-                                            "Stream transform failed",
-                                        ))).await;
+                                        let _ = tx
+                                            .send(Err(std::io::Error::other(
+                                                "Stream transform failed",
+                                            )))
+                                            .await;
                                     }
                                     break;
                                 }
@@ -3811,6 +3909,22 @@ pub(crate) fn normalize_chat_chunk(val: &mut serde_json::Value) {
     }
 }
 
+#[derive(Debug)]
+struct ChunkTransformError {
+    emitted: Bytes,
+    #[allow(dead_code)]
+    error: AppError,
+}
+
+impl ChunkTransformError {
+    fn new(output: String, error: AppError) -> Self {
+        Self {
+            emitted: Bytes::from(output),
+            error,
+        }
+    }
+}
+
 /// Line-buffered SSE transformer that handles data split across chunk boundaries.
 /// Always normalizes chat completion chunks (`delta.reasoning` → `delta.reasoning_content`,
 /// reasoning count mirrored into `usage.completion_tokens_details`)
@@ -3980,8 +4094,10 @@ impl SseTransformer {
     }
 
     /// Feed raw bytes into the buffer and return all complete transformed lines.
-    /// Incomplete lines are buffered for the next call.
-    fn process_chunk(&mut self, chunk: &[u8]) -> Result<Bytes, AppError> {
+    /// Incomplete lines are buffered for the next call. On error, returns any
+    /// already-transformed output produced earlier in the same chunk so callers
+    /// can flush events whose sequence numbers have already advanced.
+    fn process_chunk(&mut self, chunk: &[u8]) -> Result<Bytes, ChunkTransformError> {
         if self.stream_end_transform.is_some() && self.terminal_emitted {
             return Ok(Bytes::new());
         }
@@ -3994,12 +4110,18 @@ impl SseTransformer {
             // Extract the complete line including the newline. Only a complete
             // line is decoded, so a character split across chunks is whole here.
             let line_bytes: Vec<u8> = self.line_buffer.drain(..=newline_pos).collect();
-            let full_line = String::from_utf8(line_bytes).map_err(|e| {
-                AppError::Internal(anyhow::anyhow!(
-                    "Received invalid UTF-8 in SSE stream: {}",
-                    e.utf8_error()
-                ))
-            })?;
+            let full_line = match String::from_utf8(line_bytes) {
+                Ok(line) => line,
+                Err(e) => {
+                    return Err(ChunkTransformError::new(
+                        output,
+                        AppError::Internal(anyhow::anyhow!(
+                            "Received invalid UTF-8 in SSE stream: {}",
+                            e.utf8_error()
+                        )),
+                    ));
+                }
+            };
 
             let trimmed = full_line.trim_end_matches(['\n', '\r']);
             if strict_encrypted_sse && self.terminal_emitted {
@@ -4019,31 +4141,48 @@ impl SseTransformer {
             if let Some(data) = data {
                 let data = data.trim();
                 if data == "[DONE]" {
-                    self.emit_stream_end_if_needed(&mut output)?;
+                    if let Err(err) = self.emit_stream_end_if_needed(&mut output) {
+                        return Err(ChunkTransformError::new(output, err));
+                    }
                     output.push_str(&full_line);
                     continue;
                 }
                 if !data.is_empty() {
-                    // This is a JSON data line — must transform or fail
-                    let mut parsed: serde_json::Value =
-                        serde_json::from_str(data).map_err(|e| {
-                            AppError::Internal(anyhow::anyhow!(
-                                "Failed to parse SSE data line: {e}"
-                            ))
-                        })?;
+                    let mut parsed: serde_json::Value = match serde_json::from_str(data) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            return Err(ChunkTransformError::new(
+                                output,
+                                AppError::Internal(anyhow::anyhow!(
+                                    "Failed to parse SSE data line: {e}"
+                                )),
+                            ));
+                        }
+                    };
                     self.normalize_chunk(&mut parsed);
                     self.capture_meta(&parsed);
                     let ending = &full_line[trimmed.len()..];
-                    if Self::is_error_event(&parsed)
-                        && self.emit_stream_abort_if_needed(&parsed, &mut output)?
-                    {
-                        break;
+                    if Self::is_error_event(&parsed) {
+                        match self.emit_stream_abort_if_needed(&parsed, &mut output) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(err) => return Err(ChunkTransformError::new(output, err)),
+                        }
                     }
                     if let Some(ref extra) = self.extra_transform {
-                        (extra)(&mut parsed)?;
+                        if let Err(err) = (extra)(&mut parsed) {
+                            return Err(ChunkTransformError::new(output, err));
+                        }
                     }
-                    let re_serialized =
-                        serde_json::to_string(&parsed).map_err(|e| AppError::Internal(e.into()))?;
+                    let re_serialized = match serde_json::to_string(&parsed) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Err(ChunkTransformError::new(
+                                output,
+                                AppError::Internal(e.into()),
+                            ));
+                        }
+                    };
                     output.push_str("data: ");
                     output.push_str(&re_serialized);
                     output.push_str(ending);
@@ -4051,15 +4190,16 @@ impl SseTransformer {
                 }
             }
             if strict_encrypted_sse && !trimmed.is_empty() {
-                // Under E2EE v4, never forward arbitrary non-data lines (for example
-                // raw JSON if a backend ignored `stream: true`, or unauthenticated
-                // `event:` / comment payloads) out of the TEE.
+                // Under E2EE v4, never forward arbitrary non-data lines out of the TEE.
                 if trimmed.starts_with(':') {
                     continue;
                 }
-                return Err(AppError::Internal(anyhow::anyhow!(
-                    "Unexpected non-data SSE line in encrypted stream"
-                )));
+                return Err(ChunkTransformError::new(
+                    output,
+                    AppError::Internal(anyhow::anyhow!(
+                        "Unexpected non-data SSE line in encrypted stream"
+                    )),
+                ));
             }
             // Pass through non-data lines and empty lines
             output.push_str(&full_line);

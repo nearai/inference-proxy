@@ -187,6 +187,7 @@ pub fn apply_priority(
     let priority = resolve_priority(headers, trusted_caller);
     let engine_priority = if lower_first { -priority } else { priority };
     if let Some(body) = request_json.as_object_mut() {
+        body.remove("request_priority");
         body.insert("priority".to_string(), Value::from(engine_priority));
     }
     metrics::counter!("request_priority_total", "priority" => priority.to_string()).increment(1);
@@ -229,12 +230,15 @@ mod tests {
 
     #[test]
     fn client_supplied_priority_is_overwritten() {
-        let mut body = json!({"model": "m", "priority": 999, "messages": []});
+        let mut body =
+            json!({"model": "m", "priority": 999, "request_priority": 999, "messages": []});
         apply_priority(&mut body, &headers(None), false, false);
         assert_eq!(body["priority"], 0);
-        let mut body = json!({"model": "m", "priority": 999});
+        assert!(body.get("request_priority").is_none());
+        let mut body = json!({"model": "m", "priority": 999, "request_priority": 999});
         apply_priority(&mut body, &headers(Some("-1")), true, false);
         assert_eq!(body["priority"], -1);
+        assert!(body.get("request_priority").is_none());
         let mut body = json!({"model": "m"});
         apply_priority(&mut body, &headers(None), true, false);
         assert_eq!(body["priority"], 0);

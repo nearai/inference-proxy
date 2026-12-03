@@ -20,6 +20,12 @@ pub enum AppError {
     #[error("{0}")]
     BadRequest(String),
 
+    /// Duplicate E2EE v4 `(reply_key, request_nonce)` observed within the replay window.
+    /// Emits a distinct error code (`e2ee_replay`) so gateway retries can distinguish
+    /// replay collisions from ordinary client 400s.
+    #[error("Duplicate encrypted request nonce")]
+    E2eeReplay,
+
     /// A request field outside the bounds the proxy forwards
     /// (`request_guard.rs`): OpenAI's 400 shape with `param` set. The message
     /// never echoes the caller's value.
@@ -127,6 +133,60 @@ impl AppError {
             other => other,
         }
     }
+
+    /// Sanitize any error produced AFTER decrypting an E2EE v4 inner request so
+    /// private inner field names, nested schema paths, document counts, or tool
+    /// usage never leak out of the TEE in plaintext responses.
+    pub(crate) fn for_encrypted_v4_post_decrypt(self, is_v4: bool) -> Self {
+        if !is_v4 {
+            return self;
+        }
+        let sanitized = self.for_encrypted_request(true);
+        match sanitized {
+            Self::BadRequest(_) | Self::InvalidParam { .. } => {
+                Self::BadRequest("Invalid encrypted request".to_string())
+            }
+            Self::ModelNotFound { .. } => Self::ModelNotFound { model: None },
+            other => other,
+        }
+    }
+
+    /// True when the error guarantees no model output or side effect occurred, so
+    /// an E2EE v4 replay-cache reservation may safely be released for retry.
+    ///
+    /// Callers must additionally call `commit_replay()` at every dispatch/generation
+    /// boundary so post-generation failures (for example a mid-stream 429/503 or
+    /// post-inference signing/billing failure) never release a committed nonce.
+    pub(crate) fn is_guaranteed_pre_execution_failure(&self) -> bool {
+        match self {
+            Self::Overloaded { .. }
+            | Self::TierUnavailable { .. }
+            | Self::RateLimited
+            | Self::BadRequest(_)
+            | Self::InvalidParam { .. }
+            | Self::Unauthorized
+            | Self::Forbidden
+            | Self::InsufficientCredits
+            | Self::ModelNotFound { .. }
+            | Self::PayloadTooLarge { .. } => true,
+            Self::Upstream { status, .. } => {
+                *status == StatusCode::TOO_MANY_REQUESTS
+                    || *status == StatusCode::SERVICE_UNAVAILABLE
+                    || status.is_client_error()
+            }
+            Self::UpstreamParsed {
+                status, error_type, ..
+            } => {
+                error_type == "upstream_unreachable"
+                    || *status == StatusCode::TOO_MANY_REQUESTS
+                    || *status == StatusCode::SERVICE_UNAVAILABLE
+                    || status.is_client_error()
+            }
+            Self::BillingUnavailable | Self::E2eeReplay | Self::NotFound(_) | Self::Internal(_) => {
+                false
+            }
+        }
+    }
 }
 
 /// Longest requested model name echoed back in the `model_not_found` message.
@@ -231,6 +291,18 @@ impl IntoResponse for AppError {
                         "type": "invalid_request_error",
                         "param": param,
                         "code": null,
+                    }
+                });
+                return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
+            }
+            AppError::E2eeReplay => {
+                metrics::counter!("http_errors_total", "error_type" => "e2ee_replay").increment(1);
+                let body = serde_json::json!({
+                    "error": {
+                        "message": "Duplicate encrypted request nonce",
+                        "type": "e2ee_replay",
+                        "param": null,
+                        "code": "e2ee_replay",
                     }
                 });
                 return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();

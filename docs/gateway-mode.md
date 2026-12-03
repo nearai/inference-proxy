@@ -162,8 +162,8 @@ engine does not accept (`reasoning_effort_map`, see
 
 The router fails closed: only declared routes exist. The TLS terminator in
 front of the gateway should additionally expose only `/v1/chat/completions`,
-`/v1/completions`, `/v1/models` and `/healthz`; `/metrics` and `/v1/metrics`
-are operator-only.
+`/v1/completions`, `/v1/models` and `/healthz`, and `/decide/batch` where it is
+served; `/metrics` and `/v1/metrics` are operator-only.
 
 ## Priority
 
@@ -956,12 +956,14 @@ the same host are still two backends as far as this check can tell.
 #### Models listed but served elsewhere
 
 `listed_models`, next to `models`, names models this gateway publishes in
-[`/v1/models`](#v1models) and serves nothing for: no backends, pool, probes,
-admission or client. It is for a model whose route is answered by something
-else on the same host, for example a path the host's front end sends straight
-to cloud-api, when the aggregator reads its whole catalog from this one
-document. A request naming one here is a `404 model_not_found`, as for any id
-the process does not serve.
+[`/v1/models`](#v1models) and does not serve on its chat routes: no pool,
+probes, admission or engine client. It is for a model whose route is answered
+by something else on the same host, for example a path the host's front end
+sends straight to cloud-api, when the aggregator reads its whole catalog from
+this one document. A chat or completions request naming one here is a
+`404 model_not_found`, as for any id the process does not serve. The one route
+the gateway itself can serve for such a model is
+[`POST /decide/batch`](#decision-batches).
 
 ```json
 {
@@ -977,12 +979,80 @@ the process does not serve.
 | `id` | required | The exact cloud-api model name, under the same rule as a served `id`. |
 | `capacity_concurrency` | not declared | Concurrency declared on the model's `/v1/models` entry. |
 | `capacity_requests_per_minute` | not declared | Requests per minute declared on it. |
-| `discount_to_user` | list price | Published on its entry, under the rules of `VLLM_PROXY_DISCOUNT_TO_USER`. |
+| `discount_to_user` | list price | Published on its entry, under the rules of `VLLM_PROXY_DISCOUNT_TO_USER`, and sent on the usage reports of its decision batches. |
+| `decide_batch` | no route | The backend of this model's decision batches, see below. |
 
 No key falls back to a process-level variable: those describe the models the
 process serves. Any other key is refused, an id may appear once across
 `models` and `listed_models`, and `models` still has to list at least one
 model.
+
+#### Decision batches
+
+A listed model with a `decide_batch` block is served on `POST /decide/batch`: a
+JSON batch of typed questions, answered without streaming. Without such a model
+the route does not exist. A process that serves one model never has it.
+
+```json
+{
+  "models": [{"id": "example/alpha", "backend_urls": ["https://alpha-b1.inference.example"]}],
+  "listed_models": [
+    {
+      "id": "example/decider",
+      "capacity_concurrency": 8,
+      "decide_batch": {
+        "backend_url": "https://decider.example",
+        "backend_token_env": "VLLM_BACKEND_TOKEN_DECIDER"
+      }
+    }
+  ]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `backend_url` | Base URL; requests go to `<backend_url>/decide/batch`. `https`, or `http` to this host only. |
+| `backend_token_env` | Name of the variable that holds the backend's bearer, under the same rule as a served model's. |
+
+- **One model.** The request body names no model, so at most one entry can have
+  the block, and its requests are billed under that entry's `id` at its
+  `discount_to_user`.
+- **Callers.** Cloud API keys only, under the same organization allowlist as on
+  the other routes; the gateway's own token is refused. The list is therefore
+  refused without `CLOUD_API_URL` and usage reporting. Encryption headers are a
+  `400`.
+- **Backend token.** The backend's own: the list is refused when it is also the
+  value of a `TOKEN`, of `CLOUD_API_USAGE_TOKEN`, of `VLLM_BACKEND_TOKEN` or of
+  a served model's token.
+- **Limits.** `capacity_concurrency` is required and is also the most batches in
+  flight; past it the answer is a `429` with `Retry-After`. A request body may
+  be up to 8 MiB, or `VLLM_PROXY_MAX_REQUEST_SIZE` if that is less, and has to
+  be complete before it takes a place. The backend has 120 seconds, or
+  `VLLM_PROXY_TIMEOUT_SECS` if that is less, and its answer may be up to 32 MiB.
+- **Pass-through.** Both bodies are forwarded as the bytes they are. No caller
+  header goes to the backend. It gets its own bearer and a request id that the
+  gateway generates for each request, and no redirect is followed.
+- **A caller that leaves.** Its batch goes on. It stays in flight until the
+  backend is done with it, and its usage is reported. At shutdown the process
+  waits for it as for an open request. Its report is then delivered before the
+  exit only within `VLLM_PROXY_USAGE_REPORT_SHUTDOWN_DRAIN_SECS`.
+- **Billing.** The answer must have `results[].answers[].ok` and, once a
+  question was answered, `meta.usage.billed_input_tokens` and an optional
+  `meta.usage.output_tokens`. They are reported as a `chat_completion` under
+  the request id sent to the backend. A batch in which no question was answered
+  is returned and not billed. An answer that cannot be billed is a `502` and is
+  not returned.
+- **Errors.** The backend's `400` and `422` are returned with their JSON body.
+  Its `413`, `429` and `5xx` keep their status and not their body. `429` and
+  `5xx` also keep `Retry-After`, and a `429` without one gets the gateway's. An
+  answer that takes too long is a `504`. Anything else is a `502`: no
+  connection, an answer cut short, any other success or client error, a
+  redirect. An error status holds even when its body cannot be read; the body
+  is then the gateway's.
+
+Every response after the key check is counted in
+`inference_proxy_model_requests_total` with `endpoint="/decide/batch"`. The
+batches in flight are the gauge `decide_batch_inflight{model}`.
 
 ### Reasoning efforts a model does not accept
 
@@ -1153,8 +1223,9 @@ models.
 Usage reports carry the selected model's `id` and its discount.
 
 Only what is defined for several models is served: `/v1/chat/completions`,
-`/v1/completions`, `/v1/models`, `/healthz`, `/metrics` and `/version`. Every
-other route of the binary (tokenize, embeddings, rerank, score, images, audio,
+`/v1/completions`, `/v1/models`, `/healthz`, `/metrics` and `/version`, and
+with a [`decide_batch`](#decision-batches) model `/decide/batch`. Every other
+route of the binary (tokenize, embeddings, rerank, score, images, audio,
 privacy, `/v1/metrics`, attestation, signatures, OHTTP, `/`) answers the `404`
 of an undeclared route.
 
@@ -1264,7 +1335,7 @@ these an error rate could not be read per model:
 
 - `inference_proxy_model_requests_total{endpoint, status, model}`: one per
   `/v1/chat/completions` or `/v1/completions` response of a request whose
-  model was resolved. `endpoint` is the route and `status` the HTTP status the
+  model was resolved, and one per `/decide/batch` response. `endpoint` is the route and `status` the HTTP status the
   client was sent, whoever decided it: the engine (a `200`, or its own `4xx`
   or `5xx` as the gateway forwards it, so an engine `500` is a `500` here and
   not a `502`), the gateway refusing (`429` at the admission budget or on the
@@ -1290,7 +1361,8 @@ A request without a resolved model is in neither series: an unknown or missing
 `model` (the `404` above, counted by `request_model_match_total`) and
 everything refused before the body's `model` is read (the key check's `401`,
 `402`, `403` and `429`, the per-IP rate limit, a `413`, a body that is not a
-JSON object).
+JSON object). `/decide/batch` has one model, whatever the body says, so there
+everything after the key check is counted, a `413` included.
 
 The share of one model's responses that are server errors, and of its streams
 that failed after their `200`:

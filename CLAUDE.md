@@ -155,8 +155,8 @@ through the `model_counter!`/`model_gauge!`/`model_histogram!` macros
 (`model_metrics.rs`): a `model` label in list mode, exactly the old series
 without one. Two series exist in list mode only (`ModelRequest`, same file):
 `inference_proxy_model_requests_total{endpoint,status,model}`, counted on what
-the chat/completions handlers return (`count_response`, so every exit after
-model selection), and `inference_proxy_model_stream_errors_total{endpoint,model}`
+the chat/completions and `/decide/batch` handlers return (`count_response`, so
+every exit after model selection), and `inference_proxy_model_stream_errors_total{endpoint,model}`
 for a stream that failed after its 200 (`count_stream_error`, in the streaming
 task). A third, `inference_proxy_model_reasoning_effort_mapped_total{effort,model}`,
 counts the requests a model's `reasoning_effort_map` changed
@@ -171,6 +171,17 @@ variable, so without a fallback: `single_model` gives the empty map and
 test runs the built binary), so list-mode wiring belongs in the library, not
 in `main.rs`. Without the variable the process serves one model from env and
 nothing may change for it.
+
+`POST /decide/batch` (`routes/decide.rs`) exists only in list mode with a
+`decide_batch` block on one of `listed_models` (`DecideBatch`,
+`ModelList::decide_batch`). It is not a served model: its body names no model,
+it has its own bearer (checked by value against every other backend token) and
+its own client that follows no redirect, and it never uses a pool, `model_for`
+or a caller's header. Both bodies pass through unchanged; the answer is parsed
+only to bill it. The exchange with the backend is a task that holds its place
+in flight until it has reported its usage, so it must not end with its caller;
+`main` waits for the last one (`DecideBatch::idle`) before the usage report
+drain. `routes::ServedBy` says which processes register a POST route.
 
 ### Cloud API integration
 

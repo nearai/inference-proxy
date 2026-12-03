@@ -138,6 +138,8 @@ pub async fn classify(
             request_hash: None,
             response_transform: None,
             chunk_transform: None,
+            stream_end_transform: None,
+            replay_enc: None,
             backend_guard: Some(backend_guard),
             stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
             sse_keepalive_secs: 0,

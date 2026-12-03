@@ -1,0 +1,6 @@
+# Mirrors the advisory ignores in deny.toml that cargo audit would otherwise fail on.
+# See deny.toml for the reasoning; drop together.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3 via crypto_box 0.9; AVX-512 backend needs nightly, we build on stable
+]

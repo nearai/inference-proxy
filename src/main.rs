@@ -354,6 +354,7 @@ async fn main() -> anyhow::Result<()> {
     let model_name = config.model_name.clone();
     let state = AppState {
         api_key_cache: Default::default(),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
         rerank_limiter: Arc::new(vllm_proxy_rs::rerank_limit::RerankLimiter::new(
             config.rerank_limits,
         )),

@@ -5,6 +5,51 @@ const DEFAULT_GEMMA4_ALLOWED_MEDIA_DOMAIN: &str = "prod-files-secure.s3.us-west-
 /// Default `OHTTP_MAX_INFLIGHT`: high enough not to refuse normal relay
 /// traffic, while still bounding it.
 pub const DEFAULT_OHTTP_MAX_INFLIGHT: usize = 128;
+/// Default minimum E2EE protocol version accepted (`VLLM_PROXY_MIN_E2EE_VERSION`).
+pub const DEFAULT_MIN_E2EE_VERSION: u8 = 1;
+/// Allowed hostnames for `WEB_CONTEXT_SEARCH_URL` in production mode.
+pub const ALLOWED_WEB_CONTEXT_SEARCH_HOSTS: &[&str] = &["api.search.brave.com"];
+
+/// Validate `WEB_CONTEXT_SEARCH_URL`.
+///
+/// Production (`dev_mode == false`) requires `https://` on an allowlisted host
+/// with default port and no userinfo, so unmeasured runtime configuration cannot
+/// redirect server-side search traffic to an arbitrary endpoint.
+/// In `dev_mode == true`, loopback `http`/`https` URLs are also accepted for
+/// local development and integration tests.
+pub fn validate_web_context_search_url(raw: &str, dev_mode: bool) -> anyhow::Result<()> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|_| anyhow::anyhow!("WEB_CONTEXT_SEARCH_URL must be a valid URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("WEB_CONTEXT_SEARCH_URL must not contain userinfo");
+    }
+    let host_allowlisted = matches!(
+        parsed.host(),
+        Some(url::Host::Domain(domain))
+            if ALLOWED_WEB_CONTEXT_SEARCH_HOSTS
+                .iter()
+                .any(|allowed| domain.eq_ignore_ascii_case(allowed))
+    );
+    let port_default_https = parsed.port().is_none() || parsed.port() == Some(443);
+    if parsed.scheme() == "https" && host_allowlisted && port_default_https {
+        return Ok(());
+    }
+    if dev_mode {
+        let is_loopback = match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if matches!(parsed.scheme(), "http" | "https") && is_loopback {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "WEB_CONTEXT_SEARCH_URL must use https on an allowlisted host ({})",
+        ALLOWED_WEB_CONTEXT_SEARCH_HOSTS.join(", ")
+    );
+}
 
 fn env_or(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_string())
@@ -1072,6 +1117,9 @@ pub struct Config {
     pub agent_loop_max_iterations: u32,
     /// Per-tool-call timeout for the Brave HTTP request.
     pub web_context_search_timeout_secs: u64,
+    /// Minimum E2EE protocol version accepted (`VLLM_PROXY_MIN_E2EE_VERSION`,
+    /// 1..=4, default 1).
+    pub min_e2ee_version: u8,
 }
 
 impl Config {
@@ -1690,6 +1738,7 @@ impl Config {
             agent_loop_max_iterations: u32::try_from(env_int("AGENT_LOOP_MAX_ITERATIONS", 5))
                 .map_err(|_| anyhow::anyhow!("AGENT_LOOP_MAX_ITERATIONS exceeds the u32 range"))?,
             web_context_search_timeout_secs: env_int("WEB_CONTEXT_SEARCH_TIMEOUT_SECS", 30) as u64,
+            min_e2ee_version: env_parse("VLLM_PROXY_MIN_E2EE_VERSION", DEFAULT_MIN_E2EE_VERSION)?,
         };
 
         // Validate attestation cache TTL (TTL/2 is used as refresh interval, so TTL < 2 would cause a busy loop)
@@ -1734,11 +1783,21 @@ impl Config {
             anyhow::bail!("STARTUP_CHECK_TIMEOUT_SECS must be greater than 0");
         }
 
+        if !matches!(config.min_e2ee_version, 1..=4) {
+            anyhow::bail!(
+                "VLLM_PROXY_MIN_E2EE_VERSION must be between 1 and 4 (got {})",
+                config.min_e2ee_version
+            );
+        }
+
         // Agent loop: URL and key must both be set or both unset; iteration cap must be positive.
         if config.web_context_search_url.is_some() != config.web_context_search_api_key.is_some() {
             anyhow::bail!(
                 "WEB_CONTEXT_SEARCH_URL and WEB_CONTEXT_SEARCH_API_KEY or BRAVE_LLM_CONTEXT_API_KEY must both be set or both unset"
             );
+        }
+        if let Some(ref url) = config.web_context_search_url {
+            validate_web_context_search_url(url, config.dev_mode)?;
         }
         if config.agent_loop_max_iterations == 0 {
             anyhow::bail!("AGENT_LOOP_MAX_ITERATIONS must be at least 1");
@@ -3378,7 +3437,10 @@ mod tests {
 
             // The agent loop places its own backend requests, which no tier
             // restriction reaches.
-            env::set_var("WEB_CONTEXT_SEARCH_URL", "https://brave.test");
+            env::set_var(
+                "WEB_CONTEXT_SEARCH_URL",
+                "https://api.search.brave.com/res/v1/llm/context",
+            );
             assert!(err().contains("WEB_CONTEXT_SEARCH_URL"), "{}", err());
             env::remove_var("WEB_CONTEXT_SEARCH_URL");
             gateway_env_cleanup();
@@ -3611,7 +3673,10 @@ mod tests {
             &[
                 ("MODEL_NAME", "model"),
                 ("TOKEN", "tok"),
-                ("WEB_CONTEXT_SEARCH_URL", "https://brave.test/context"),
+                (
+                    "WEB_CONTEXT_SEARCH_URL",
+                    "https://api.search.brave.com/res/v1/llm/context",
+                ),
                 ("WEB_CONTEXT_SEARCH_API_KEY", ""),
                 ("BRAVE_LLM_CONTEXT_API_KEY", "brave-alias-key"),
             ],
@@ -4117,7 +4182,10 @@ mod tests {
                 let config = Config::from_env().unwrap();
                 assert_eq!(config.admission_max_inflight, 48);
                 // Web context search runs outside the lane budget.
-                env::set_var("WEB_CONTEXT_SEARCH_URL", "https://search.example");
+                env::set_var(
+                    "WEB_CONTEXT_SEARCH_URL",
+                    "https://api.search.brave.com/res/v1/llm/context",
+                );
                 env::set_var("WEB_CONTEXT_SEARCH_API_KEY", "search-secret");
                 let err = Config::from_env().unwrap_err().to_string();
                 assert!(err.contains("WEB_CONTEXT_SEARCH_URL"), "{err}");
@@ -4462,7 +4530,10 @@ mod tests {
             (
                 "WEB_CONTEXT_SEARCH_URL",
                 &[
-                    ("WEB_CONTEXT_SEARCH_URL", "https://search.example"),
+                    (
+                        "WEB_CONTEXT_SEARCH_URL",
+                        "https://api.search.brave.com/res/v1/llm/context",
+                    ),
                     ("WEB_CONTEXT_SEARCH_API_KEY", "search-secret"),
                 ],
             ),
@@ -4828,5 +4899,68 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn test_validate_web_context_search_url() {
+        // Production mode allows only https on the allowlisted host with default port.
+        assert!(validate_web_context_search_url(
+            "https://api.search.brave.com/res/v1/llm/context",
+            false
+        )
+        .is_ok());
+        assert!(validate_web_context_search_url(
+            "https://API.SEARCH.BRAVE.COM:443/res/v1/llm/context",
+            false
+        )
+        .is_ok());
+        for bad in [
+            "http://api.search.brave.com/res/v1/llm/context",
+            "https://evil.example/res/v1/llm/context",
+            "https://api.search.brave.com.evil.example/res/v1/llm/context",
+            "https://api.search.brave.com:8443/res/v1/llm/context",
+            "https://user:pass@api.search.brave.com/res/v1/llm/context",
+            "http://127.0.0.1:8080/res/v1/llm/context",
+            "http://localhost:8080/res/v1/llm/context",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_web_context_search_url(bad, false).is_err(),
+                "prod mode must reject {bad}"
+            );
+        }
+
+        // Dev mode additionally allows loopback endpoints for local testing.
+        assert!(validate_web_context_search_url("http://127.0.0.1:8080/context", true).is_ok());
+        assert!(validate_web_context_search_url("http://localhost:8080/context", true).is_ok());
+        assert!(validate_web_context_search_url("http://[::1]:8080/context", true).is_ok());
+        assert!(validate_web_context_search_url("https://evil.example/context", true).is_err());
+        assert!(
+            validate_web_context_search_url("http://user@127.0.0.1:8080/context", true).is_err()
+        );
+    }
+
+    #[test]
+    fn test_min_e2ee_version_config() {
+        with_env_vars(&[("MODEL_NAME", "m"), ("TOKEN", "t")], || {
+            env::remove_var("VLLM_PROXY_MIN_E2EE_VERSION");
+            assert_eq!(Config::from_env().unwrap().min_e2ee_version, 1);
+
+            for v in ["1", "2", "3", "4"] {
+                env::set_var("VLLM_PROXY_MIN_E2EE_VERSION", v);
+                assert_eq!(
+                    Config::from_env().unwrap().min_e2ee_version,
+                    v.parse::<u8>().unwrap()
+                );
+            }
+            for bad in ["0", "5", "abc"] {
+                env::set_var("VLLM_PROXY_MIN_E2EE_VERSION", bad);
+                assert!(
+                    Config::from_env().is_err(),
+                    "VLLM_PROXY_MIN_E2EE_VERSION={bad} must fail"
+                );
+            }
+            env::remove_var("VLLM_PROXY_MIN_E2EE_VERSION");
+        });
     }
 }

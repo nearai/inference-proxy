@@ -13,6 +13,10 @@ pub(crate) struct TestAppOptions {
     pub(crate) transcriptions_url_override: Option<String>,
     pub(crate) rerank_url_override: Option<String>,
     pub(crate) rerank_limiter: Option<Arc<rerank_limit::RerankLimiter>>,
+    pub(crate) min_e2ee_version: Option<u8>,
+    pub(crate) web_context_search_url: Option<String>,
+    pub(crate) web_context_search_api_key: Option<String>,
+    pub(crate) first_token_deadline_ms: Option<u64>,
 }
 
 pub(crate) fn test_signing_pair() -> signing::SigningPair {
@@ -118,7 +122,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         priority_size_tiers: None,
         stream_error_peek_ms: 0,
         stream_commit_ms: 0,
-        first_token_deadline_ms: 0,
+        first_token_deadline_ms: options.first_token_deadline_ms.unwrap_or(0),
         first_token_deadline_per_1k_tokens_ms: 0,
         first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),
@@ -156,10 +160,11 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
             .unwrap_or_else(|| "/var/run/dstack.sock".to_string()),
         gpu_evidence_delegate_url: None,
         gpu_evidence_delegate_timeout_secs: 30,
-        web_context_search_api_key: None,
-        web_context_search_url: None,
+        web_context_search_api_key: options.web_context_search_api_key,
+        web_context_search_url: options.web_context_search_url,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: options.min_e2ee_version.unwrap_or(1),
     };
 
     let signing_pair = test_signing_pair();
@@ -208,6 +213,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
         admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
     let rate_limiter = rate_limit::build_rate_limiter(100, 200);
     let rate_limit_state = rate_limit::RateLimitState {

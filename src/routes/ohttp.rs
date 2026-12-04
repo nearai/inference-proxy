@@ -196,15 +196,14 @@ pub async fn ohttp_config(State(state): State<AppState>) -> Result<Response, App
 ///
 /// **Trusted gateway semantics:** Outer `Bearer` auth is validated the same way
 /// as a direct client call. In particular, features that apply only when the caller
-/// uses the deployment `config.token` (and not cloud `sk-` keys)—for example
-/// honoring inner `X-Request-Hash` for signing in chat routes—will apply once
+/// uses the deployment `config.token` (and not cloud `sk-` keys) will apply once
 /// the relay injects that token. Encrypted inner headers still come from the end
 /// client, so with an outer `Bearer` this server drops the inner headers that only
 /// a trusted caller may set (`X-Request-Hash`, `X-NearAI-Priority`,
-/// `x-nearai-replica`; see `skip_inner_header`). A relay between untrusted
-/// clients and this server should still strip or override sensitive inner
-/// headers when building BHTTP. Hash binding rules are documented on
-/// [`resolve_request_hash_for_signing`].
+/// `X-NearAI-Include-Usage`, `X-NearAI-Cache-Salt`, `x-nearai-replica`; see
+/// `skip_inner_header`). A relay between untrusted clients and this server should
+/// still strip or override sensitive inner headers when building BHTTP. Hash
+/// binding rules are documented on [`resolve_request_hash_for_signing`].
 ///
 /// [`resolve_request_hash_for_signing`]: crate::routes::chat::resolve_request_hash_for_signing
 ///
@@ -657,10 +656,11 @@ fn collect_response_headers(response: &reqwest::Response) -> Vec<(Vec<u8>, Vec<u
 /// `outer_authorization`: if it is a usable `Bearer` value (e.g. relay-injected
 /// `Authorization` on `POST /ohttp`), it is attached to the loopback request,
 /// the inner `Authorization` field is skipped, and trusted-only inner headers
-/// (`X-Request-Hash`, `X-NearAI-Priority`, `x-nearai-replica`) are scrubbed
-/// because the outer bearer establishes trusted-gateway semantics. Inner
-/// `X-Org-Id`, `X-Workspace-Id` and `X-Request-Id` are always dropped; the
-/// loopback carries the outer request id. See [`skip_inner_header`].
+/// (`X-Request-Hash`, `X-NearAI-Priority`, `X-NearAI-Include-Usage`,
+/// `X-NearAI-Cache-Salt`, `x-nearai-replica`) are scrubbed because the outer
+/// bearer establishes trusted-gateway semantics. Inner `X-Org-Id`,
+/// `X-Workspace-Id` and `X-Request-Id` are always dropped; the loopback carries
+/// the outer request id. See [`skip_inner_header`].
 fn parse_bhttp_and_build_loopback(
     listen_port: u16,
     timeout_secs: u64,
@@ -786,12 +786,15 @@ fn skip_inner_header(name: &[u8], relay_outer_bearer: bool) -> bool {
 }
 
 /// Headers honoured only from a trusted (config-token) caller, plus the inner
-/// `Authorization` the outer bearer replaces: request-hash binding for
-/// signing, engine priority, and the backend placement hint.
+/// `Authorization` the outer bearer replaces: engine priority, streaming usage
+/// injection, prompt-cache salt, the backend placement hint, and legacy
+/// `X-Request-Hash` (scrubbed as defense in depth).
 fn is_trusted_caller_header(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"authorization")
         || name.eq_ignore_ascii_case(b"x-request-hash")
         || name.eq_ignore_ascii_case(crate::priority::PRIORITY_HEADER.as_bytes())
+        || name.eq_ignore_ascii_case(crate::routes::chat::INCLUDE_USAGE_HEADER.as_bytes())
+        || name.eq_ignore_ascii_case(crate::cache_salt::CACHE_SALT_HEADER.as_bytes())
         || name.eq_ignore_ascii_case(crate::backend_affinity::REPLICA_HINT_HEADER.as_bytes())
 }
 
@@ -972,6 +975,10 @@ mod tests {
             "X-Request-Hash",
             "x-nearai-priority",
             "X-NearAI-Priority",
+            "x-nearai-include-usage",
+            "X-NearAI-Include-Usage",
+            "x-nearai-cache-salt",
+            "X-NearAI-Cache-Salt",
             "x-nearai-replica",
             "X-NearAI-Replica",
             "X-NEARAI-REPLICA",

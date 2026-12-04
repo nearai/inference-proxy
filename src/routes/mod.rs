@@ -42,6 +42,23 @@ pub const ROUTE_OHTTP_WELL_KNOWN: &str = "/.well-known/ohttp-gateway";
 pub const ROUTE_OHTTP_CONFIG: &str = "/v1/ohttp/config";
 pub const ROUTE_OHTTP_RELAY: &str = "/ohttp";
 
+/// Response header advertising that this proxy hashes exact wire request bodies
+/// (no `X-Request-Hash` override) and honors `X-NearAI-Include-Usage` and
+/// `X-NearAI-Cache-Salt` from trusted gateways forwarding raw client bodies.
+pub const VERBATIM_REQUEST_HEADER: &str = "x-nearai-verbatim-request";
+
+async fn verbatim_request_capability_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static(VERBATIM_REQUEST_HEADER),
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response
+}
+
 /// What a POST route does with the client body. Every POST route is declared
 /// in [`POST_ROUTES`] with one of these, so a new route has to say how its
 /// body reaches an engine before it can be registered.
@@ -276,6 +293,9 @@ pub fn build_model_list_router(decide_batch: bool) -> Router<AppState> {
         ServedBy::SingleModel => false,
     })
     .fallback(unknown_route)
+    .layer(axum::middleware::from_fn(
+        verbatim_request_capability_middleware,
+    ))
 }
 
 pub fn build_router() -> Router<AppState> {
@@ -309,6 +329,9 @@ pub fn build_router() -> Router<AppState> {
     .fallback(unknown_route)
     .layer(axum::middleware::from_fn(
         crate::direct_deprecation::notice_middleware,
+    ))
+    .layer(axum::middleware::from_fn(
+        verbatim_request_capability_middleware,
     ))
 }
 

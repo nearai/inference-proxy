@@ -1280,6 +1280,12 @@ pub struct ProxyOpts {
     pub first_token_deadline: Option<FirstTokenDeadline>,
 }
 
+impl ProxyOpts {
+    fn receipt_signer(&self) -> crate::signing::ReceiptSigner {
+        crate::encryption::receipt_signer(&self.signing, self.replay_enc.as_ref())
+    }
+}
+
 /// A streaming request's first-token deadline, built once per request by the
 /// route (`proxy::first_token_deadline`).
 #[derive(Clone, Copy, Debug)]
@@ -2345,7 +2351,7 @@ async fn proxy_json_request_inner(
 
     // Sign and cache
     let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.signing.sign_chat(&text).map_err(|e| {
+    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
         error!(error_kind = "signing", "Signing failed");
         AppError::Internal(e)
     })?;
@@ -3458,7 +3464,7 @@ async fn proxy_streaming_request_inner(
         let (log_request_id, log_org_id, log_workspace_id) = log_ids_or_empty(&opts.tracing_ids);
         let completion_tracing_ids = opts.tracing_ids.clone();
 
-        let signing = opts.signing;
+        let signing = opts.receipt_signer();
         let cache = opts.cache;
         let usage_reporter = opts.usage_reporter;
         let model_name = opts.model_name;
@@ -4489,7 +4495,7 @@ async fn proxy_multipart_request_inner(
 
     // Sign and cache
     let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.signing.sign_chat(&text).map_err(|e| {
+    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
         error!(error_kind = "signing", "Signing failed");
         AppError::Internal(e)
     })?;
@@ -4654,7 +4660,7 @@ pub(crate) async fn sign_and_cache_json_response(
 
     // Sign and cache
     let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.signing.sign_chat(&text).map_err(|e| {
+    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
         error!(error_kind = "signing", "Signing failed");
         AppError::Internal(e)
     })?;

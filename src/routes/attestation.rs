@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::attestation::AttestationResult;
 use crate::error::AppError;
-use crate::types::AttestationResponse;
+use crate::types::{AttestationResponse, ModelKeyMode};
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -14,6 +14,7 @@ pub struct AttestationQuery {
     pub signing_algo: Option<String>,
     pub nonce: Option<String>,
     pub signing_address: Option<String>,
+    pub key_mode: Option<ModelKeyMode>,
     /// Include TLS certificate fingerprint in the report data.
     /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || cert_fingerprint).
     pub include_tls_fingerprint: Option<bool>,
@@ -30,7 +31,18 @@ pub async fn attestation_report(
                 .to_string(),
         ));
     }
-    let signing_algo = query.signing_algo.as_deref().unwrap_or("ecdsa");
+    let fallback_algo = if query.key_mode.is_some() {
+        "ed25519"
+    } else {
+        "ecdsa"
+    };
+    let signing_algo = query.signing_algo.as_deref().unwrap_or(fallback_algo);
+
+    if query.key_mode.is_some() && signing_algo != "ed25519" {
+        return Err(AppError::BadRequest(
+            "Ephemeral model keys require Ed25519".into(),
+        ));
+    }
 
     if signing_algo != "ecdsa" && signing_algo != "ed25519" {
         return Err(AppError::BadRequest(
@@ -44,11 +56,20 @@ pub async fn attestation_report(
             state.signing.ecdsa.signing_address_bytes.clone(),
             state.signing.ecdsa.signing_public_key.clone(),
         ),
-        "ed25519" => (
-            state.signing.ed25519.signing_address.clone(),
-            state.signing.ed25519.signing_address_bytes.clone(),
-            state.signing.ed25519.signing_public_key.clone(),
-        ),
+        "ed25519" => {
+            let signer = match query.key_mode {
+                Some(ModelKeyMode::Ephemeral) => state
+                    .ephemeral_signer
+                    .as_deref()
+                    .ok_or(AppError::EphemeralModelKeyUnavailable)?,
+                None => &state.signing.ed25519,
+            };
+            (
+                signer.signing_address.clone(),
+                signer.signing_address_bytes.clone(),
+                signer.signing_public_key.clone(),
+            )
+        }
         _ => unreachable!(),
     };
 
@@ -76,6 +97,10 @@ pub async fn attestation_report(
     } else {
         None
     };
+    if query.key_mode.is_some() && include_tls && tls_fp_snapshot.is_none() {
+        return Err(AppError::EphemeralModelKeyUnavailable);
+    }
+
     let compose = state
         .config
         .compose_manager_url
@@ -88,6 +113,7 @@ pub async fn attestation_report(
             signing_algo,
             signing_public_key: &signing_public_key,
             signing_address_bytes: &signing_address_bytes,
+            key_mode: query.key_mode,
             nonce: query.nonce.as_deref(),
             gpu_no_hw_mode: state.config.gpu_no_hw_mode,
             tls_cert_fingerprint: tls_fp_snapshot.as_deref(),
@@ -116,7 +142,11 @@ pub async fn attestation_report(
         )
             .into_response()),
         AttestationResult::Fresh(report) => {
-            let ohttp_attestation = state.ohttp_attestation_ed25519.clone();
+            let ohttp_attestation = if query.key_mode.is_none() {
+                state.ohttp_attestation_ed25519.clone()
+            } else {
+                None
+            };
 
             // Cache nonce-less reports so subsequent requests get the full response
             // including compose-manager attestation.

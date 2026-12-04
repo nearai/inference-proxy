@@ -118,6 +118,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
         backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
+        ephemeral_model_keys: false,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -189,6 +190,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
     ]));
 
     let state = AppState {
+        ephemeral_signer: None,
         models: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),

@@ -30,6 +30,43 @@ top-level keys are rejected with `400 Bad Request`:
 Multipart uploads (`/v1/images/edits`, `/v1/audio/transcriptions`) are rejected
 with `400 Bad Request` under `X-Encryption-Version: 4`.
 
+### Ephemeral model key mode
+
+When enabled with `VLLM_PROXY_EPHEMERAL_MODEL_KEYS=1` on a single-model TEE
+proxy, ephemeral mode uses one in-memory Ed25519 signer for the lifetime of the
+process. The existing Ed25519-to-X25519
+conversion supplies the request decryption key. The mode is disabled by
+default and does not change the default KMS key or evidence format.
+
+Request `GET /v1/attestation/report` with `key_mode=ephemeral`,
+`signing_algo=ed25519`, and a fresh 32-byte hex nonce. Verify the quote and
+expected measurements before encrypting to the returned signer. An ephemeral
+report has `key_mode: ephemeral` in JSON; the quote, not the JSON field
+alone, establishes the mode. Its 64-byte report data is:
+
+```text
+SHA-256(UTF8("nearai-ephemeral-model-key-v1") || 0x00
+        || raw_signer_public_key_32
+        || canonical_model_utf8_len_u32_be || canonical_model_utf8
+        || tls_binding)
+    || caller_nonce_32
+
+tls_binding = 0x00
+            | 0x01 || raw_tls_spki_sha256_32
+```
+
+For a request, use the exact model ID bound by the quote, send
+`X-Key-Mode: ephemeral`, and pin the attested Ed25519 public key in
+`X-Model-Pub-Key`, in addition to the regular v4 headers.
+The proxy rejects a mismatched pin with HTTP 409 and
+`error.code = "stale_model_key"`. Refresh evidence before retrying. The
+proxy does not fall back to the default key. Fetch receipts with
+`signing_algo=ed25519` and verify against the attestation used for the
+original request. The receipt does not contain an ECDSA signature.
+
+A later compromise of the live process key can expose captures from that
+process's lifetime. This mode does not provide per-request forward secrecy.
+
 ### Request framing, padding, and AAD
 
 The plaintext inside `encrypted_request` is a binary frame padded with zero

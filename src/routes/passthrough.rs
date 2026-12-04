@@ -114,6 +114,7 @@ pub async fn embeddings(
         UsageType::Embedding,
         tracing_ids,
         enc_ctx,
+        &headers,
         Endpoint::Embeddings,
         auth.cloud_api_key.is_some(),
     )
@@ -149,6 +150,7 @@ pub async fn rerank(
         UsageType::Rerank,
         tracing_ids,
         enc_ctx,
+        &headers,
         Endpoint::Rerank,
         auth.cloud_api_key.is_some(),
     )
@@ -182,6 +184,7 @@ pub async fn score(
         UsageType::Score,
         tracing_ids,
         enc_ctx,
+        &headers,
         Endpoint::Score,
         auth.cloud_api_key.is_some(),
     )
@@ -215,6 +218,7 @@ pub async fn images_generations(
         UsageType::ImageGeneration,
         tracing_ids,
         enc_ctx,
+        &headers,
         Endpoint::ImagesGenerations,
         auth.cloud_api_key.is_some(),
     )
@@ -494,9 +498,15 @@ async fn json_passthrough_encrypted(
     usage_type: UsageType,
     tracing_ids: TracingIds,
     enc_ctx: Option<encryption::EncryptionContext>,
+    headers: &HeaderMap,
     endpoint: Endpoint,
     direct_key: bool,
 ) -> Result<Response, AppError> {
+    let ephemeral_signer = crate::ephemeral_keys::select_signer(
+        headers,
+        enc_ctx.as_ref(),
+        state.ephemeral_signer.as_ref(),
+    )?;
     let max_size = size_fn(&state.config);
     let request_body = read_body_with_limit(body, max_size).await?;
 
@@ -515,11 +525,12 @@ async fn json_passthrough_encrypted(
             if !is_v4 {
                 validate_rerank_document_count(endpoint, &request_json)?;
             }
-            let active_enc = encryption::decrypt_request(
+            let active_enc = encryption::decrypt_request_with_signer(
                 &mut request_json,
                 endpoint,
                 ctx,
                 &state.signing,
+                ephemeral_signer.map(|signer| (signer, state.config.model_name.as_str())),
                 &state.e2ee_replay_cache,
             )?;
             let post_decrypt: Result<Vec<u8>, AppError> = async {

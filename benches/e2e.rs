@@ -109,6 +109,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
+        ephemeral_model_keys: false,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -174,6 +175,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
+        ephemeral_signer: None,
         models: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
@@ -304,6 +306,7 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
     // Pre-populate cache
     let report = types::AttestationReport {
+        key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890".to_string(),
         signing_algo: "ecdsa".to_string(),
@@ -342,6 +345,7 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
 fn bench_attestation_report_serialization(c: &mut Criterion) {
     let report = types::AttestationReport {
+        key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890abcdef1234567890abcdef12".to_string(),
         signing_algo: "ecdsa".to_string(),

@@ -212,7 +212,16 @@ fn with_post_routes(
 ) -> Router<AppState> {
     for route in POST_ROUTES {
         if serves(route.served_by) {
-            router = router.route(route.path, (route.handler)());
+            let handler = (route.handler)();
+            let handler = if crate::ephemeral_keys::supported_path(route.path) {
+                handler
+            } else {
+                handler.layer(axum::middleware::from_fn(
+                    crate::ephemeral_keys::reject_unsupported_mode,
+                ))
+            };
+
+            router = router.route(route.path, handler);
         }
     }
     router

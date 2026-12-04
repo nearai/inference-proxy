@@ -98,18 +98,27 @@ impl EcdsaContext {
 impl Ed25519Context {
     /// Create from raw 32-byte key material.
     pub fn from_key_bytes(key_bytes: &[u8; 32]) -> Result<Self> {
-        let signing_key = Ed25519SigningKey::from_bytes(key_bytes);
+        Ok(Self::from_signing_key(Ed25519SigningKey::from_bytes(
+            key_bytes,
+        )))
+    }
+
+    pub fn generate() -> Self {
+        Self::from_signing_key(Ed25519SigningKey::generate(&mut rand::rng()))
+    }
+
+    fn from_signing_key(signing_key: Ed25519SigningKey) -> Self {
         let verifying_key = signing_key.verifying_key();
         let pk_bytes = verifying_key.to_bytes();
         let signing_address = hex::encode(pk_bytes);
         let signing_public_key = signing_address.clone();
 
-        Ok(Ed25519Context {
+        Self {
             signing_key,
             signing_address,
             signing_address_bytes: pk_bytes.to_vec(),
             signing_public_key,
-        })
+        }
     }
 
     /// Access the raw 32-byte secret key bytes (needed for encryption and OHTTP key derivation).
@@ -126,6 +135,35 @@ impl Ed25519Context {
     /// Sign a UTF-8 message. Returns hex-encoded 64-byte signature.
     pub fn sign(&self, message: &str) -> Result<String> {
         self.sign_bytes(message.as_bytes())
+    }
+
+    fn sign_receipt(&self, text: &str) -> Result<String> {
+        let start = std::time::Instant::now();
+        let signature = self.sign(text)?;
+        metrics::counter!("signatures_generated_total", "algorithm" => "ed25519").increment(1);
+        metrics::histogram!("signature_generation_duration_seconds", "algorithm" => "ed25519")
+            .record(start.elapsed().as_secs_f64());
+        Ok(signature)
+    }
+}
+
+pub(crate) enum ReceiptSigner {
+    Model(std::sync::Arc<SigningPair>),
+    Ephemeral(std::sync::Arc<Ed25519Context>),
+}
+
+impl ReceiptSigner {
+    pub(crate) fn sign_chat(&self, text: &str) -> Result<crate::types::SignedChat> {
+        match self {
+            Self::Model(signing) => signing.sign_chat(text),
+            Self::Ephemeral(signing) => Ok(crate::types::SignedChat {
+                text: text.to_owned(),
+                signature_ecdsa: None,
+                signing_address_ecdsa: None,
+                signature_ed25519: signing.sign_receipt(text)?,
+                signing_address_ed25519: signing.signing_address.clone(),
+            }),
+        }
     }
 }
 
@@ -189,16 +227,12 @@ impl SigningPair {
         metrics::histogram!("signature_generation_duration_seconds", "algorithm" => "ecdsa")
             .record(start_ecdsa.elapsed().as_secs_f64());
 
-        let start_ed25519 = std::time::Instant::now();
-        let sig_ed25519 = self.ed25519.sign(text)?;
-        metrics::counter!("signatures_generated_total", "algorithm" => "ed25519").increment(1);
-        metrics::histogram!("signature_generation_duration_seconds", "algorithm" => "ed25519")
-            .record(start_ed25519.elapsed().as_secs_f64());
+        let sig_ed25519 = self.ed25519.sign_receipt(text)?;
 
         Ok(crate::types::SignedChat {
             text: text.to_string(),
-            signature_ecdsa: sig_ecdsa,
-            signing_address_ecdsa: self.ecdsa.signing_address.clone(),
+            signature_ecdsa: Some(sig_ecdsa),
+            signing_address_ecdsa: Some(self.ecdsa.signing_address.clone()),
             signature_ed25519: sig_ed25519,
             signing_address_ed25519: self.ed25519.signing_address.clone(),
         })
@@ -433,10 +467,13 @@ mod tests {
         let signed = pair.sign_chat(text).unwrap();
 
         assert_eq!(signed.text, text);
-        assert_eq!(signed.signing_address_ecdsa, ecdsa_addr);
+        assert_eq!(
+            signed.signing_address_ecdsa.as_deref(),
+            Some(ecdsa_addr.as_str())
+        );
         assert_eq!(signed.signing_address_ed25519, ed25519_addr);
-        assert!(signed.signature_ecdsa.starts_with("0x"));
-        assert_eq!(signed.signature_ecdsa.len(), 132);
+        assert!(signed.signature_ecdsa.as_deref().unwrap().starts_with("0x"));
+        assert_eq!(signed.signature_ecdsa.as_deref().unwrap().len(), 132);
         assert_eq!(signed.signature_ed25519.len(), 128);
     }
 
@@ -577,8 +614,9 @@ mod tests {
         let signed = pair.sign_chat(text).unwrap();
 
         // Verify ECDSA
-        let recovered_addr = recover_ecdsa_address(&signed.text, &signed.signature_ecdsa);
-        assert_eq!(recovered_addr, signed.signing_address_ecdsa);
+        let recovered_addr =
+            recover_ecdsa_address(&signed.text, signed.signature_ecdsa.as_deref().unwrap());
+        assert_eq!(Some(recovered_addr), signed.signing_address_ecdsa);
 
         // Verify Ed25519
         assert!(verify_ed25519(
@@ -598,8 +636,9 @@ mod tests {
 
         // Tampered text should fail both
         let tampered = "tampered:hash";
-        let recovered_addr = recover_ecdsa_address(tampered, &signed.signature_ecdsa);
-        assert_ne!(recovered_addr, signed.signing_address_ecdsa);
+        let recovered_addr =
+            recover_ecdsa_address(tampered, signed.signature_ecdsa.as_deref().unwrap());
+        assert_ne!(Some(recovered_addr), signed.signing_address_ecdsa);
 
         assert!(!verify_ed25519(
             tampered,
@@ -619,7 +658,7 @@ mod tests {
 
         // Should be able to sign
         let signed = pair.sign_chat("test:hash").unwrap();
-        assert!(signed.signature_ecdsa.starts_with("0x"));
+        assert!(signed.signature_ecdsa.as_deref().unwrap().starts_with("0x"));
         assert_eq!(signed.signature_ed25519.len(), 128);
     }
 }

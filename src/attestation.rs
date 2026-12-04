@@ -29,6 +29,7 @@ pub const DEFAULT_ATTESTATION_MAX_INFLIGHT: usize = 5;
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 struct AttestationCacheKey {
     signing_algo: String,
+    key_mode: Option<crate::types::ModelKeyMode>,
     include_tls_fingerprint: bool,
 }
 
@@ -313,14 +314,25 @@ impl AttestationCache {
         }
     }
 
-    /// Get pre-serialized JSON bytes for a cached report, if fresh.
+    /// Get bytes for a fresh default-mode cached report.
     pub async fn get_bytes(
         &self,
         signing_algo: &str,
         include_tls_fingerprint: bool,
     ) -> Option<bytes::Bytes> {
+        self.get_bytes_for_mode(signing_algo, None, include_tls_fingerprint)
+            .await
+    }
+
+    async fn get_bytes_for_mode(
+        &self,
+        signing_algo: &str,
+        key_mode: Option<crate::types::ModelKeyMode>,
+        include_tls_fingerprint: bool,
+    ) -> Option<bytes::Bytes> {
         let key = AttestationCacheKey {
             signing_algo: signing_algo.to_string(),
+            key_mode,
             include_tls_fingerprint,
         };
         let reports = self.reports.read().await;
@@ -343,6 +355,7 @@ impl AttestationCache {
     ) -> Option<AttestationReport> {
         let key = AttestationCacheKey {
             signing_algo: signing_algo.to_string(),
+            key_mode: None,
             include_tls_fingerprint,
         };
         let reports = self.reports.read().await;
@@ -389,6 +402,7 @@ impl AttestationCache {
         };
         let key = AttestationCacheKey {
             signing_algo: signing_algo.to_string(),
+            key_mode: report.key_mode,
             include_tls_fingerprint,
         };
         let mut reports = self.reports.write().await;
@@ -558,6 +572,7 @@ pub fn spawn_cache_refresh_task(
                         signing_algo: algo,
                         signing_public_key: &signing_public_key,
                         signing_address_bytes: &signing_address_bytes,
+                        key_mode: None,
                         nonce: None,
                         gpu_no_hw_mode,
                         tls_cert_fingerprint: None,
@@ -600,6 +615,7 @@ pub fn spawn_cache_refresh_task(
                             signing_algo: algo,
                             signing_public_key: &signing_public_key,
                             signing_address_bytes: &signing_address_bytes,
+                            key_mode: None,
                             nonce: None,
                             gpu_no_hw_mode,
                             tls_cert_fingerprint: Some(fp.as_str()),
@@ -677,6 +693,43 @@ fn build_report_data(
     }
     data[32..64].copy_from_slice(nonce);
     data
+}
+
+/// This separate, versioned domain prevents a default-key report from proving
+/// ephemeral mode. The marker makes the optional TLS fingerprint unambiguous.
+fn build_ephemeral_report_data(
+    signer: &[u8],
+    model: &str,
+    nonce: &[u8; 32],
+    cert_fingerprint: Option<&[u8]>,
+) -> Result<Vec<u8>, AttestationError> {
+    let signer: &[u8; 32] = signer
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("ephemeral attestation requires an Ed25519 signer"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"nearai-ephemeral-model-key-v1\0");
+    hasher.update(signer);
+    hasher.update(
+        u32::try_from(model.len())
+            .map_err(anyhow::Error::from)?
+            .to_be_bytes(),
+    );
+    hasher.update(model.as_bytes());
+
+    match cert_fingerprint {
+        Some(fingerprint) => {
+            let fingerprint: &[u8; 32] = fingerprint
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid ephemeral attestation TLS fingerprint"))?;
+            hasher.update([1]);
+            hasher.update(fingerprint);
+        }
+        None => hasher.update([0]),
+    }
+
+    let mut data = hasher.finalize().to_vec();
+    data.extend_from_slice(nonce);
+    Ok(data)
 }
 
 /// Parse nonce from hex string or generate random 32 bytes.
@@ -1037,6 +1090,7 @@ pub struct AttestationParams<'a> {
     pub signing_algo: &'a str,
     pub signing_public_key: &'a str,
     pub signing_address_bytes: &'a [u8],
+    pub key_mode: Option<crate::types::ModelKeyMode>,
     pub nonce: Option<&'a str>,
     pub gpu_no_hw_mode: bool,
     pub tls_cert_fingerprint: Option<&'a str>,
@@ -1284,11 +1338,19 @@ async fn generate_attestation_inner(
         .map_err(|e| {
             AttestationError::Internal(anyhow::anyhow!("bad cert fingerprint hex: {e}"))
         })?;
-    let report_data = build_report_data(
-        params.signing_address_bytes,
-        &nonce_bytes,
-        fp_bytes.as_deref(),
-    );
+    let report_data = match params.key_mode {
+        Some(crate::types::ModelKeyMode::Ephemeral) => build_ephemeral_report_data(
+            params.signing_address_bytes,
+            params.model_name,
+            &nonce_bytes,
+            fp_bytes.as_deref(),
+        )?,
+        None => build_report_data(
+            params.signing_address_bytes,
+            &nonce_bytes,
+            fp_bytes.as_deref(),
+        ),
+    };
 
     // Run TDX quote and GPU evidence collection in parallel.
     // These are independent: TDX quote talks to dstack via Unix socket,
@@ -1339,6 +1401,7 @@ async fn generate_attestation_inner(
         signing_address: params.signing_address.to_string(),
         signing_algo: params.signing_algo.to_string(),
         signing_public_key: params.signing_public_key.to_string(),
+        key_mode: params.key_mode,
         request_nonce: nonce_hex,
         intel_quote: quote_result.quote,
         nvidia_payload,
@@ -1383,7 +1446,11 @@ pub(crate) async fn generate_attestation_with_compose(
     if params.nonce.is_none() {
         if let Some(cache) = cache {
             if let Some(bytes) = cache
-                .get_bytes(params.signing_algo, params.tls_cert_fingerprint.is_some())
+                .get_bytes_for_mode(
+                    params.signing_algo,
+                    params.key_mode,
+                    params.tls_cert_fingerprint.is_some(),
+                )
                 .await
             {
                 return Ok((AttestationResult::CachedBytes(bytes), None));
@@ -1412,6 +1479,89 @@ pub(crate) async fn generate_attestation_with_compose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ephemeral_report_binds_signer_mode_model_nonce_and_tls_fingerprint() {
+        let signer = [0xaa; 32];
+        let nonce = [0xbb; 32];
+        let fingerprint = [0xcc; 32];
+
+        let unbound_tls = build_ephemeral_report_data(&signer, "test-model", &nonce, None).unwrap();
+        let bound_tls =
+            build_ephemeral_report_data(&signer, "test-model", &nonce, Some(&fingerprint)).unwrap();
+
+        assert_eq!(
+            hex::encode(&unbound_tls[..32]),
+            "3f60e0ca0d49237dfdcf2509d10846362f1b329029cfbf7e17bbf44675b35e5d",
+        );
+        assert_eq!(
+            hex::encode(&bound_tls[..32]),
+            "8600ea011997a55fb304c3646f19cded2ba8f8b09e8a0bb7b31be47600a9c810",
+        );
+        assert_eq!(&unbound_tls[32..], &nonce);
+        assert_eq!(&bound_tls[32..], &nonce);
+        assert_ne!(unbound_tls, build_report_data(&signer, &nonce, None));
+        assert_ne!(
+            bound_tls,
+            build_report_data(&signer, &nonce, Some(&fingerprint))
+        );
+        assert_ne!(
+            unbound_tls,
+            build_ephemeral_report_data(&[0x11; 32], "test-model", &nonce, None).unwrap(),
+        );
+        assert_ne!(
+            bound_tls,
+            build_ephemeral_report_data(&signer, "test-model", &nonce, Some(&[0x11; 32])).unwrap(),
+        );
+        assert_ne!(
+            unbound_tls,
+            build_ephemeral_report_data(&signer, "different-model", &nonce, None).unwrap(),
+        );
+        assert!(build_ephemeral_report_data(&signer[..20], "test-model", &nonce, None).is_err());
+        assert!(build_ephemeral_report_data(
+            &signer,
+            "test-model",
+            &nonce,
+            Some(&fingerprint[..31])
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn attestation_cache_separates_default_and_ephemeral_evidence() {
+        use crate::types::ModelKeyMode;
+
+        let cache = AttestationCache::new(300);
+        let default = make_test_report("ed25519", "default");
+        let ephemeral = AttestationReport {
+            key_mode: Some(ModelKeyMode::Ephemeral),
+            ..make_test_report("ed25519", "ephemeral")
+        };
+
+        cache.set("ed25519", false, default, None, None).await;
+        assert!(cache
+            .get_bytes_for_mode("ed25519", Some(ModelKeyMode::Ephemeral), false)
+            .await
+            .is_none());
+
+        cache.set("ed25519", false, ephemeral, None, None).await;
+        let default = cache
+            .get_bytes_for_mode("ed25519", None, false)
+            .await
+            .unwrap();
+        let ephemeral = cache
+            .get_bytes_for_mode("ed25519", Some(ModelKeyMode::Ephemeral), false)
+            .await
+            .unwrap();
+        let default: crate::types::AttestationResponse = serde_json::from_slice(&default).unwrap();
+        let ephemeral: crate::types::AttestationResponse =
+            serde_json::from_slice(&ephemeral).unwrap();
+
+        assert_eq!(default.report.key_mode, None);
+        assert_eq!(default.report.request_nonce, "default");
+        assert_eq!(ephemeral.report.key_mode, Some(ModelKeyMode::Ephemeral));
+        assert_eq!(ephemeral.report.request_nonce, "ephemeral");
+    }
 
     #[test]
     fn test_build_report_data_structure() {
@@ -1724,6 +1874,7 @@ mod tests {
             signing_address: "0xtest".to_string(),
             signing_algo: algo.to_string(),
             signing_public_key: "pk".to_string(),
+            key_mode: None,
             request_nonce: nonce.to_string(),
             intel_quote: "quote".to_string(),
             nvidia_payload: "payload".to_string(),
@@ -1745,6 +1896,7 @@ mod tests {
             signing_address: "test",
             signing_public_key: "test",
             signing_address_bytes: &[1; 20],
+            key_mode: None,
             gpu_no_hw_mode: true,
             tls_cert_fingerprint: None,
         };

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::error::AppError;
-use crate::signing::SigningPair;
+use crate::signing::{Ed25519Context, ReceiptSigner, SigningPair};
 
 #[path = "encryption_v4.rs"]
 pub mod v4;
@@ -48,6 +48,19 @@ impl ActiveEncryption {
     /// Derive a per-request TEE-secret cache-isolation seed when v4 is active.
     pub fn v4_cache_isolation_seed(&self) -> Option<[u8; 32]> {
         self.v4.as_ref().map(V4Session::cache_isolation_seed)
+    }
+}
+
+pub(crate) fn receipt_signer(
+    default: &Arc<SigningPair>,
+    active: Option<&ActiveEncryption>,
+) -> ReceiptSigner {
+    match active
+        .and_then(|enc| enc.v4.as_ref())
+        .and_then(|session| session.ephemeral_signer.as_ref())
+    {
+        Some(signer) => ReceiptSigner::Ephemeral(Arc::clone(signer)),
+        None => ReceiptSigner::Model(Arc::clone(default)),
     }
 }
 
@@ -1644,8 +1657,43 @@ pub fn decrypt_request(
     signing: &SigningPair,
     replay_cache: &E2eeReplayCache,
 ) -> Result<ActiveEncryption, AppError> {
+    decrypt_request_with_signer(value, endpoint, ctx, signing, None, replay_cache)
+}
+
+pub(crate) fn decrypt_request_with_signer(
+    value: &mut serde_json::Value,
+    endpoint: Endpoint,
+    ctx: EncryptionContext,
+    signing: &SigningPair,
+    ephemeral: Option<(Arc<Ed25519Context>, &str)>,
+    replay_cache: &E2eeReplayCache,
+) -> Result<ActiveEncryption, AppError> {
+    let ephemeral_signer = if let Some((signer, attested_model)) = ephemeral {
+        if ctx.version != 4 || ctx.algo != EncryptionAlgo::Ed25519 {
+            return Err(AppError::BadRequest(
+                "Ephemeral model keys require E2EE v4 with Ed25519".into(),
+            ));
+        }
+        if value.get("model").and_then(serde_json::Value::as_str) != Some(attested_model) {
+            return Err(AppError::BadRequest(
+                "Encrypted request model does not match the attested model".into(),
+            ));
+        }
+
+        Some(signer)
+    } else {
+        None
+    };
+
     if ctx.version == 4 {
-        let session = v4::decrypt_request_envelope(value, endpoint, &ctx, signing, replay_cache)?;
+        let session = v4::decrypt_request_envelope_with_signer(
+            value,
+            endpoint,
+            &ctx,
+            signing,
+            ephemeral_signer,
+            replay_cache,
+        )?;
         Ok(ActiveEncryption {
             ctx,
             v4: Some(session),

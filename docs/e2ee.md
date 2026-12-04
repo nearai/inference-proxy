@@ -53,7 +53,7 @@ SHA-256(algorithm_domain || 0x00 || canonical_public_key
 tls_binding = 0x00
             | 0x01 || raw_tls_spki_sha256_32
 
-algorithm_domain = UTF8("nearai-ephemeral-model-key-v1")        for Ed25519
+algorithm_domain = UTF8("nearai-ephemeral-ed25519-model-key-v1")        for Ed25519
                  | UTF8("nearai-ephemeral-ecdsa-model-key-v1")  for ECDSA
 canonical_public_key = 32 raw bytes for Ed25519
                      | 64 bytes secp256k1 X || Y for ECDSA

@@ -698,16 +698,20 @@ fn build_report_data(
 /// This separate, versioned domain prevents a default-key report from proving
 /// ephemeral mode. The marker makes the optional TLS fingerprint unambiguous.
 fn build_ephemeral_report_data(
+    signing_algo: &str,
     signer: &[u8],
     model: &str,
     nonce: &[u8; 32],
     cert_fingerprint: Option<&[u8]>,
 ) -> Result<Vec<u8>, AttestationError> {
-    let domain: &[u8] = match signer.len() {
-        32 => b"nearai-ephemeral-model-key-v1\0",
-        64 => b"nearai-ephemeral-ecdsa-model-key-v1\0",
-        _ => return Err(anyhow::anyhow!("invalid ephemeral public key length").into()),
+    let (expected_key_len, domain): (usize, &[u8]) = match signing_algo {
+        "ed25519" => (32, b"nearai-ephemeral-ed25519-model-key-v1\0"),
+        "ecdsa" => (64, b"nearai-ephemeral-ecdsa-model-key-v1\0"),
+        _ => return Err(anyhow::anyhow!("unsupported ephemeral signing algorithm").into()),
     };
+    if signer.len() != expected_key_len {
+        return Err(anyhow::anyhow!("invalid ephemeral public key length").into());
+    }
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hasher.update(signer);
@@ -1342,6 +1346,7 @@ async fn generate_attestation_inner(
         })?;
     let report_data = match params.key_mode {
         Some(crate::types::ModelKeyMode::Ephemeral) => build_ephemeral_report_data(
+            params.signing_algo,
             &hex::decode(params.signing_public_key).map_err(anyhow::Error::from)?,
             params.model_name,
             &nonce_bytes,
@@ -1488,17 +1493,24 @@ mod tests {
         let nonce = [0xbb; 32];
         let fingerprint = [0xcc; 32];
 
-        let unbound_tls = build_ephemeral_report_data(&signer, "test-model", &nonce, None).unwrap();
-        let bound_tls =
-            build_ephemeral_report_data(&signer, "test-model", &nonce, Some(&fingerprint)).unwrap();
+        let unbound_tls =
+            build_ephemeral_report_data("ed25519", &signer, "test-model", &nonce, None).unwrap();
+        let bound_tls = build_ephemeral_report_data(
+            "ed25519",
+            &signer,
+            "test-model",
+            &nonce,
+            Some(&fingerprint),
+        )
+        .unwrap();
 
         assert_eq!(
             hex::encode(&unbound_tls[..32]),
-            "3f60e0ca0d49237dfdcf2509d10846362f1b329029cfbf7e17bbf44675b35e5d",
+            "bbe226855658d2830a2747fd46503e9fa066287c48cf7c5a551ca754857b18cd",
         );
         assert_eq!(
             hex::encode(&bound_tls[..32]),
-            "8600ea011997a55fb304c3646f19cded2ba8f8b09e8a0bb7b31be47600a9c810",
+            "349693fb2b27264921cc9efbf20600c3d25474a7a2113fcf3cdde6dfea0294ba",
         );
         assert_eq!(&unbound_tls[32..], &nonce);
         assert_eq!(&bound_tls[32..], &nonce);
@@ -1509,18 +1521,31 @@ mod tests {
         );
         assert_ne!(
             unbound_tls,
-            build_ephemeral_report_data(&[0x11; 32], "test-model", &nonce, None).unwrap(),
+            build_ephemeral_report_data("ed25519", &[0x11; 32], "test-model", &nonce, None)
+                .unwrap(),
         );
         assert_ne!(
             bound_tls,
-            build_ephemeral_report_data(&signer, "test-model", &nonce, Some(&[0x11; 32])).unwrap(),
+            build_ephemeral_report_data(
+                "ed25519",
+                &signer,
+                "test-model",
+                &nonce,
+                Some(&[0x11; 32])
+            )
+            .unwrap(),
         );
         assert_ne!(
             unbound_tls,
-            build_ephemeral_report_data(&signer, "different-model", &nonce, None).unwrap(),
+            build_ephemeral_report_data("ed25519", &signer, "different-model", &nonce, None)
+                .unwrap(),
         );
-        assert!(build_ephemeral_report_data(&signer[..20], "test-model", &nonce, None).is_err());
+        assert!(
+            build_ephemeral_report_data("ed25519", &signer[..20], "test-model", &nonce, None)
+                .is_err()
+        );
         assert!(build_ephemeral_report_data(
+            "ed25519",
             &signer,
             "test-model",
             &nonce,
@@ -1541,14 +1566,20 @@ mod tests {
         let public_key = hex::decode(&key.signing_public_key).unwrap();
         let nonce = [0xbb; 32];
 
-        let report = build_ephemeral_report_data(&public_key, "test-model", &nonce, None).unwrap();
+        let report =
+            build_ephemeral_report_data("ecdsa", &public_key, "test-model", &nonce, None).unwrap();
 
         assert_eq!(&report[32..], &nonce);
         assert_eq!(
             hex::encode(&report[..32]),
             "7554c2bc6793deae333ce9204db07bc04eabf290a81923238518ea4195ed2a68",
         );
+        assert!(
+            build_ephemeral_report_data("ed25519", &public_key, "test-model", &nonce, None)
+                .is_err()
+        );
         assert!(build_ephemeral_report_data(
+            "ecdsa",
             &key.signing_address_bytes,
             "test-model",
             &nonce,

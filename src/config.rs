@@ -6,7 +6,7 @@ const DEFAULT_GEMMA4_ALLOWED_MEDIA_DOMAIN: &str = "prod-files-secure.s3.us-west-
 /// traffic, while still bounding it.
 pub const DEFAULT_OHTTP_MAX_INFLIGHT: usize = 128;
 /// Default minimum E2EE protocol version accepted (`VLLM_PROXY_MIN_E2EE_VERSION`).
-pub const DEFAULT_MIN_E2EE_VERSION: u8 = 1;
+pub const DEFAULT_MIN_E2EE_VERSION: u8 = 3;
 /// Allowed hostnames for `WEB_CONTEXT_SEARCH_URL` in production mode.
 pub const ALLOWED_WEB_CONTEXT_SEARCH_HOSTS: &[&str] = &["api.search.brave.com"];
 
@@ -1096,7 +1096,7 @@ pub struct Config {
     /// Per-tool-call timeout for the Brave HTTP request.
     pub web_context_search_timeout_secs: u64,
     /// Minimum E2EE protocol version accepted (`VLLM_PROXY_MIN_E2EE_VERSION`,
-    /// 1..=4, default 1).
+    /// default 3). Values below 3 cannot enable retired protocols.
     pub min_e2ee_version: u8,
 }
 
@@ -4905,7 +4905,7 @@ mod tests {
     fn test_min_e2ee_version_config() {
         with_env_vars(&[("MODEL_NAME", "m"), ("TOKEN", "t")], || {
             env::remove_var("VLLM_PROXY_MIN_E2EE_VERSION");
-            assert_eq!(Config::from_env().unwrap().min_e2ee_version, 1);
+            assert_eq!(Config::from_env().unwrap().min_e2ee_version, 3);
 
             for v in ["1", "2", "3", "4"] {
                 env::set_var("VLLM_PROXY_MIN_E2EE_VERSION", v);

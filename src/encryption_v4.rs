@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ecies, nacl, nacl_v2, validate_completion_metadata_options, ChunkTransform, EncryptionAlgo,
+    ecies, ed25519_suite, validate_completion_metadata_options, ChunkTransform, EncryptionAlgo,
     EncryptionContext, Endpoint, ResponseTransform,
 };
 use crate::error::AppError;
@@ -632,8 +632,9 @@ fn decrypt_request_raw(
 ) -> Result<(Vec<u8>, [u8; 32]), AppError> {
     match ctx.algo {
         EncryptionAlgo::Ed25519 => {
-            let x25519_secret = nacl::ed25519_secret_to_x25519(signing.ed25519.secret_bytes());
-            nacl_v2::decrypt_with_aad_and_shared_secret(data, &x25519_secret, aad)
+            let x25519_secret =
+                ed25519_suite::ed25519_secret_to_x25519(signing.ed25519.secret_bytes());
+            ed25519_suite::decrypt_with_aad_and_shared_secret(data, &x25519_secret, aad)
                 .map_err(|_| AppError::BadRequest("Decryption failed".to_string()))
         }
         EncryptionAlgo::Ecdsa => {
@@ -859,9 +860,12 @@ impl V4ResponseState {
             is_final,
         );
         let ciphertext = match self.algo {
-            EncryptionAlgo::Ed25519 => {
-                nacl_v2::encrypt_symmetric(&frame, &self.response_key, &self.response_salt, &aad)
-            }
+            EncryptionAlgo::Ed25519 => ed25519_suite::encrypt_symmetric(
+                &frame,
+                &self.response_key,
+                &self.response_salt,
+                &aad,
+            ),
             EncryptionAlgo::Ecdsa => {
                 ecies::encrypt_symmetric(&frame, &self.response_key, &self.response_salt, &aad)
             }
@@ -1220,7 +1224,6 @@ pub fn encrypt_request_envelope_for_client(
         algo,
         client_pub_key: client_reply_pub_key.to_vec(),
         version: 4,
-        encrypt_all_fields: true,
     };
     let path = endpoint_path(endpoint)?;
     let aad = build_request_aad(&ctx, path, outer_model, outer_stream)?;
@@ -1231,7 +1234,7 @@ pub fn encrypt_request_envelope_for_client(
                 .try_into()
                 .map_err(|_| AppError::BadRequest("Invalid model Ed25519 key".to_string()))?;
             let model_x =
-                nacl::ed25519_public_to_x25519(&model_ed).map_err(AppError::BadRequest)?;
+                ed25519_suite::ed25519_public_to_x25519(&model_ed).map_err(AppError::BadRequest)?;
             let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
             let eph = x25519_dalek::EphemeralSecret::random_from_rng(&mut rng);
             let eph_pub = x25519_dalek::PublicKey::from(&eph);
@@ -1338,7 +1341,6 @@ pub fn decrypt_response_payload_for_client(
         algo,
         client_pub_key: client_reply_pub_key.to_vec(),
         version: 4,
-        encrypt_all_fields: true,
     };
     let canonical_key = ctx.canonical_reply_key()?;
     let suite_id = algo_suite_id(ctx.algo);
@@ -1591,7 +1593,6 @@ mod tests {
                 algo,
                 client_pub_key: reply_pub_header,
                 version: 4,
-                encrypt_all_fields: true,
             };
             let canonical_key = ctx.canonical_reply_key().unwrap();
             assert_eq!(
@@ -1674,7 +1675,7 @@ mod tests {
                     ecies::decrypt_symmetric(&ct, &resp_key, &resp_aad).unwrap()
                 }
                 EncryptionAlgo::Ed25519 => {
-                    nacl_v2::decrypt_symmetric(&ct, &resp_key, &resp_aad).unwrap()
+                    ed25519_suite::decrypt_symmetric(&ct, &resp_key, &resp_aad).unwrap()
                 }
             };
             let decoded: Value =
@@ -1731,7 +1732,7 @@ mod tests {
                         ecies::decrypt_symmetric(&ev_ct, &sse_resp_key, &aad).unwrap()
                     }
                     EncryptionAlgo::Ed25519 => {
-                        nacl_v2::decrypt_symmetric(&ev_ct, &sse_resp_key, &aad).unwrap()
+                        ed25519_suite::decrypt_symmetric(&ev_ct, &sse_resp_key, &aad).unwrap()
                     }
                 };
                 let ev_json: Value =
@@ -1761,7 +1762,7 @@ mod tests {
                         ecies::decrypt_symmetric(&entry_ct, &sse_resp_key, &aad).unwrap()
                     }
                     EncryptionAlgo::Ed25519 => {
-                        nacl_v2::decrypt_symmetric(&entry_ct, &sse_resp_key, &aad).unwrap()
+                        ed25519_suite::decrypt_symmetric(&entry_ct, &sse_resp_key, &aad).unwrap()
                     }
                 };
                 let entry_json: Value =
@@ -1777,11 +1778,11 @@ mod tests {
             ecdsa: EcdsaContext::from_key_bytes(&[0x78; 32]).unwrap(),
             ed25519: Ed25519Context::from_key_bytes(&[0x78; 32]).unwrap(),
         };
-        let x25519_secret = nacl::ed25519_secret_to_x25519(signing.ed25519.secret_bytes());
+        let x25519_secret = ed25519_suite::ed25519_secret_to_x25519(signing.ed25519.secret_bytes());
         let mut bad_blob = vec![0u8; 32 + 24 + 32];
         // First 32 bytes are all-zero (non-contributory X25519 point).
         bad_blob[32] = 1;
-        let err = nacl_v2::decrypt_with_aad(&bad_blob, &x25519_secret, b"aad").unwrap_err();
+        let err = ed25519_suite::decrypt_with_aad(&bad_blob, &x25519_secret, b"aad").unwrap_err();
         assert!(err.contains("Non-contributory"));
     }
 
@@ -1795,7 +1796,6 @@ mod tests {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: hex::decode(&signing.ed25519.signing_public_key).unwrap(),
             version: 4,
-            encrypt_all_fields: true,
         };
         let cache = E2eeReplayCache::default();
         let guard = cache.reserve(&ctx.client_pub_key, &[9u8; 16]).unwrap();

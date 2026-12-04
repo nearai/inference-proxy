@@ -95,7 +95,7 @@ async fn serve(
         && agent_loop::is_web_context_search_request(&request_json)
     {
         return Err(AppError::BadRequest(
-            "web_context_search is not supported with legacy E2EE (v1-v3)".to_string(),
+            "web_context_search is not supported with E2EE v3".to_string(),
         ));
     }
 
@@ -320,7 +320,7 @@ async fn chat_completions_post_decrypt(
     if agent_loop::is_web_context_search_request(&request_json) {
         if active_enc.as_ref().is_some_and(|enc| enc.ctx.version < 4) {
             return Err(AppError::BadRequest(
-                "web_context_search is not supported with legacy E2EE (v1-v3)".to_string(),
+                "web_context_search is not supported with E2EE v3".to_string(),
             ));
         }
         if !is_stream {

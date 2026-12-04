@@ -7170,7 +7170,6 @@ data: [DONE]
                 algo: EncryptionAlgo::Ed25519,
                 client_pub_key: client_pub,
                 version: 4,
-                encrypt_all_fields: true,
             };
             let replay = E2eeReplayCache::new();
             let session = decrypt_request_envelope(

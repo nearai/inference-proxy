@@ -1358,9 +1358,7 @@ async fn mid_stream_error_chunk_skips_done_and_signature() {
 /// client's encrypted prompt, so `web_context_search` must be refused with 400
 /// before invoking the upstream model or the search endpoint.
 #[tokio::test]
-async fn legacy_e2ee_rejects_web_context_search() {
-    use vllm_proxy_rs::encryption;
-
+async fn v3_rejects_web_context_search() {
     let upstream = MockServer::start().await;
     let brave = MockServer::start().await;
 
@@ -1380,78 +1378,40 @@ async fn legacy_e2ee_rejects_web_context_search() {
     let brave_url = format!("{}/res/v1/llm/context", brave.uri());
     let app = build_agent_loop_app(&upstream.uri(), Some(&brave_url));
 
-    let client_ecdsa: [u8; 32] = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
-        0x1f, 0x20,
-    ];
-    let client_ed25519: [u8; 32] = [
-        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
-        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
-        0x3f, 0x40,
-    ];
-    let client_pair = signing::SigningPair {
-        ecdsa: signing::EcdsaContext::from_key_bytes(&client_ecdsa).unwrap(),
-        ed25519: signing::Ed25519Context::from_key_bytes(&client_ed25519).unwrap(),
-    };
-    let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
+    let client_key = signing::Ed25519Context::from_key_bytes(&[42; 32]).unwrap();
+    let request_body = serde_json::json!({
+        "model": "test-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "deadbeef"}],
+        "tools": [{"type": "web_context_search", "count": 3}],
+    });
 
-    let server_ed25519: [u8; 32] = [
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ];
-    let server_ed25519_ctx = signing::Ed25519Context::from_key_bytes(&server_ed25519).unwrap();
-    let server_pub_bytes = hex::decode(&server_ed25519_ctx.signing_public_key).unwrap();
-
-    for version in [1u8, 2, 3] {
-        let encrypted_content = if version <= 2 {
-            let enc_for_request = encryption::EncryptionContext {
-                algo: encryption::EncryptionAlgo::Ed25519,
-                client_pub_key: server_pub_bytes.clone(),
-                version,
-                encrypt_all_fields: false,
-            };
-            encryption::encrypt_string("hello", &enc_for_request, &client_pair).unwrap()
-        } else {
-            // Rejected before field decryption; include non-empty hex ciphertext.
-            "deadbeef".to_string()
-        };
-
-        let request_body = serde_json::json!({
-            "model": "test-model",
-            "stream": true,
-            "messages": [{"role": "user", "content": encrypted_content}],
-            "tools": [{"type": "web_context_search", "count": 3}],
-        });
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header("authorization", "Bearer test-token")
-                    .header("content-type", "application/json")
-                    .header("x-signing-algo", "ed25519")
-                    .header("x-client-pub-key", &client_pub_hex)
-                    .header("x-encryption-version", version.to_string())
-                    .body(Body::from(request_body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "E2EE v{version} + web_context_search must be rejected"
-        );
-        let body = body_to_string(response).await;
-        assert!(
-            body.contains("web_context_search is not supported with legacy E2EE"),
-            "unexpected error for v{version}: {body}"
-        );
-    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", &client_key.signing_public_key)
+                .header("x-encryption-version", "3")
+                .body(Body::from(request_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "E2EE v3 + web_context_search must be rejected"
+    );
+    let body = body_to_string(response).await;
+    assert!(
+        body.contains("web_context_search is not supported with E2EE v3"),
+        "unexpected error for v3: {body}"
+    );
 }
 
 // ── second-round review regression tests ────────────────────────────

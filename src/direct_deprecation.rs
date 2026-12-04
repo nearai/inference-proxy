@@ -24,8 +24,8 @@ use crate::auth::{AuthPath, IngressRouteKind, RequestSource};
 /// When direct access was deprecated: 2026-11-20T00:00:00Z, as an RFC 9745
 /// date (`@` and Unix seconds).
 pub const DEPRECATION: &str = "@1795132800";
-/// The last day direct access is supported, 2026-12-06, as an HTTP-date.
-pub const SUNSET: &str = "Sun, 06 Dec 2026 23:59:59 GMT";
+/// The last day direct access is supported, 2026-12-18, as an HTTP-date.
+pub const SUNSET: &str = "Fri, 18 Dec 2026 23:59:59 GMT";
 /// The migration guide.
 pub const DEPRECATION_LINK: &str =
     "<https://docs.near.ai/cloud/guides/direct-to-gateway>; rel=\"deprecation\"; type=\"text/html\"";
@@ -91,13 +91,16 @@ mod tests {
     #[test]
     fn dates_decode_to_the_announced_days() {
         let seconds: i64 = DEPRECATION.strip_prefix('@').unwrap().parse().unwrap();
+
         assert_eq!(
             jiff::Timestamp::from_second(seconds).unwrap().to_string(),
             "2026-11-20T00:00:00Z"
         );
+
         // The RFC 2822 parser also checks the weekday against the date.
         let sunset = jiff::fmt::rfc2822::parse(SUNSET).unwrap();
-        assert_eq!(sunset.timestamp().to_string(), "2026-12-06T23:59:59Z");
+
+        assert_eq!(sunset.timestamp().to_string(), "2026-12-18T23:59:59Z");
     }
 
     #[test]

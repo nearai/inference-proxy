@@ -41,6 +41,8 @@ struct TestAppOptions {
     /// OHTTP relay on, looping back to `listen_port`.
     ohttp: bool,
     listen_port: u16,
+    /// `VLLM_PROXY_MIN_E2EE_VERSION`.
+    min_e2ee_version: u8,
 }
 
 impl Default for TestAppOptions {
@@ -65,6 +67,7 @@ impl Default for TestAppOptions {
             token_labels: Vec::new(),
             ohttp: false,
             listen_port: 8000,
+            min_e2ee_version: 1,
         }
     }
 }
@@ -310,6 +313,7 @@ fn build_test_app_inner_with_pool(
         web_context_search_url: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: options.min_e2ee_version,
     };
 
     // Use fixed keys for deterministic tests
@@ -377,6 +381,7 @@ fn build_test_app_inner_with_pool(
             1_200,
         )),
         backend_affinity,
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(options.rate_per_second, options.rate_burst);
@@ -2259,7 +2264,7 @@ async fn test_x_request_hash_invalid_or_same_as_body_uses_body_hash() {
 }
 
 #[tokio::test]
-async fn test_x_request_hash_honored_when_differs_from_wire_body() {
+async fn test_x_request_hash_is_ignored_even_for_trusted_caller() {
     use sha2::{Digest, Sha256};
 
     let mock_server = MockServer::start().await;
@@ -2275,19 +2280,18 @@ async fn test_x_request_hash_honored_when_differs_from_wire_body() {
 
     let app = build_test_app(&mock_server.uri());
 
-    // Wire body at proxy (e.g. gateway re-serialized JSON)
+    // Wire body received by proxy
     let wire_body = serde_json::json!({"messages": [], "stream": false});
     let wire_bytes = serde_json::to_vec(&wire_body).unwrap();
-    let _wire_hash = hex::encode(Sha256::digest(&wire_bytes));
+    let wire_hash = hex::encode(Sha256::digest(&wire_bytes));
 
-    // Header carries original client body hash (64 hex) — cloud-api pattern
-    let original_client_body = serde_json::json!({"messages": []});
-    let original_bytes = serde_json::to_vec(&original_client_body).unwrap();
-    let header_hash = hex::encode(Sha256::digest(&original_bytes));
+    // Caller supplies a different X-Request-Hash header; proxy must ignore it.
+    let other_body = serde_json::json!({"messages": []});
+    let other_bytes = serde_json::to_vec(&other_body).unwrap();
+    let header_hash = hex::encode(Sha256::digest(&other_bytes));
 
     assert_ne!(
-        hex::encode(Sha256::digest(&wire_bytes)),
-        header_hash,
+        wire_hash, header_hash,
         "test setup: wire body hash must differ from header hash"
     );
 
@@ -2307,6 +2311,13 @@ async fn test_x_request_hash_honored_when_differs_from_wire_body() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(routes::VERBATIM_REQUEST_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
 
     let sig_response = app
         .oneshot(
@@ -2324,9 +2335,172 @@ async fn test_x_request_hash_honored_when_differs_from_wire_body() {
         body["text"]
             .as_str()
             .unwrap()
-            .starts_with(&format!("test-model:{header_hash}:")),
-        "When X-Request-Hash differs from wire body hash, signed text must use header hash"
+            .starts_with(&format!("test-model:{wire_hash}:")),
+        "Signed text must always bind to the received wire body hash, never X-Request-Hash: {body}"
     );
+}
+
+#[tokio::test]
+async fn test_trusted_verbatim_headers_apply_post_hash_and_keep_wire_signature() {
+    use sha2::{Digest, Sha256};
+
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_raw(
+                    "data: {\"id\":\"chatcmpl-verbatim-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    "text/event-stream",
+                ),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let app = build_test_app(&mock_server.uri());
+
+    // Exact raw client JSON with custom key order, whitespace, and client-supplied
+    // cache_salt, priority, request_priority, rid, request_id.
+    let raw_client_body = b"{ \"stream\" : true , \"model\": \"test-model\", \"messages\": [{\"role\": \"user\", \"content\": \"hello\"}], \"cache_salt\": \"client-forged\", \"priority\": 99, \"request_priority\": 99, \"rid\": \"evil-rid\", \"request_id\": \"evil-req-id\" }";
+    let expected_request_hash = hex::encode(Sha256::digest(raw_client_body));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(auth_header().0, auth_header().1)
+                .header("x-nearai-include-usage", "true")
+                .header("x-nearai-cache-salt", "gateway-org-salt-abc123")
+                .header("x-nearai-priority", "-2")
+                .body(Body::from(&raw_client_body[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let _stream_body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+
+    // Verify upstream received server-controlled fields, never client overrides.
+    let requests = mock_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let upstream_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(upstream_body["stream_options"]["include_usage"], true);
+    assert_eq!(
+        upstream_body["stream_options"]["continuous_usage_stats"],
+        true
+    );
+    assert_eq!(upstream_body["cache_salt"], "gateway-org-salt-abc123");
+    assert_eq!(upstream_body["priority"], -2);
+    assert!(upstream_body.get("request_priority").is_none());
+    assert!(upstream_body.get("rid").is_none());
+    assert!(upstream_body.get("request_id").is_none());
+
+    // Verify signed text binds to the exact unmodified raw client bytes.
+    let sig_response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/signature/chatcmpl-verbatim-stream?signing_algo=ecdsa")
+                .header(auth_header().0, auth_header().1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sig_response.status(), StatusCode::OK);
+    let sig_json = body_to_json(sig_response).await;
+    assert!(
+        sig_json["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("test-model:{expected_request_hash}:")),
+        "Signature must hash exact raw wire body: {sig_json}"
+    );
+}
+
+#[tokio::test]
+async fn test_min_e2ee_version_enforces_floor() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-e2ee-floor",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let app_min_3 = build_test_app_inner(
+        &mock_server.uri(),
+        TestAppOptions {
+            min_e2ee_version: 3,
+            ..Default::default()
+        },
+    );
+
+    let client_ed25519 = signing::Ed25519Context::from_key_bytes(&[0x33; 32]).unwrap();
+    let client_pub_hex = client_ed25519.signing_public_key.clone();
+
+    // Unversioned (defaults to v1) and explicit v2 must be rejected when min=3.
+    for hdr in [None, Some("1"), Some("2")] {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header(auth_header().0, auth_header().1)
+            .header("x-signing-algo", "ed25519")
+            .header("x-client-pub-key", &client_pub_hex);
+        if let Some(v) = hdr {
+            req = req.header("x-encryption-version", v);
+        }
+        let resp = app_min_3
+            .clone()
+            .oneshot(
+                req.body(Body::from(
+                    serde_json::json!({"model": "test-model", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "version={hdr:?}");
+        let body = body_to_json(resp).await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("below minimum supported version 3"),
+            "unexpected error for {hdr:?}: {body}"
+        );
+    }
+
+    // Explicit v3 is accepted when min=3.
+    let resp = app_min_3
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header(auth_header().0, auth_header().1)
+                .header("x-signing-algo", "ed25519")
+                .header("x-client-pub-key", &client_pub_hex)
+                .header("x-encryption-version", "3")
+                .body(Body::from(
+                    serde_json::json!({"model": "test-model", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 // ---- Strip empty tool_calls ----
@@ -2625,6 +2799,7 @@ async fn test_tool_call_arguments_are_normalized_after_decryption() {
     let server_pub_bytes = hex::decode(test_ed25519_pub_key_hex()).unwrap();
     let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
     let enc = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
@@ -4315,6 +4490,70 @@ async fn test_direct_audio_transcription_reports_duration() {
 }
 
 #[tokio::test]
+async fn test_direct_audio_transcription_verbose_duration_is_billed() {
+    let backend = MockServer::start().await;
+    let cloud_api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "organization_id": "org-test",
+            "workspace_id": "ws-test",
+            "api_key_id": "key-test"
+        })))
+        .mount(&cloud_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/internal/usage"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&cloud_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .and(wiremock::matchers::body_string_contains("verbose_json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "text": "synthetic",
+            "duration": "1.25",
+            "language": "en",
+            "segments": []
+        })))
+        .mount(&backend)
+        .await;
+
+    let app = build_test_app_with_cloud_api(&backend.uri(), &cloud_api.uri());
+    let boundary = "----SyntheticVerboseAudioBoundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntest-model\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nsynthetic-audio\r\n--{boundary}--\r\n"
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("authorization", "Bearer sk-test-valid-key-12345678901")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get("inference-id").is_some());
+    assert_eq!(body_to_json(response).await["duration"], "1.25");
+    wait_for_usage_request(&cloud_api, 1).await;
+    let usage_reqs = get_usage_requests(&cloud_api).await;
+    assert_eq!(usage_reqs.len(), 1);
+    assert_eq!(usage_reqs[0]["type"], "audio_transcription");
+    assert_eq!(usage_reqs[0]["duration_seconds"], 2);
+}
+
+#[tokio::test]
 async fn test_audio_transcriptions_missing_duration_is_direct_only() {
     let backend = MockServer::start().await;
     let cloud_api = MockServer::start().await;
@@ -4694,6 +4933,7 @@ fn build_test_app_with_cloud_api_retries(
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
     };
 
     let ecdsa_key: [u8; 32] = [
@@ -4744,6 +4984,7 @@ fn build_test_app_with_cloud_api_retries(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
         admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(100, 200);
@@ -6287,11 +6528,13 @@ async fn test_encrypted_chat_non_streaming_ed25519() {
     let client_pub_bytes = hex::decode(&client_pub_hex).unwrap();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
 
     let dec_for_response = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
     };
@@ -6343,6 +6586,7 @@ async fn test_encrypted_chat_non_streaming_ed25519() {
 
     // Verify the server pair can NOT decrypt the response (directionality check)
     let wrong_ctx = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(&server_pub_hex).unwrap(),
     };
@@ -6373,6 +6617,7 @@ async fn test_encrypted_chat_image_validation_rejects_decrypted_bad_image() {
     let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
@@ -6447,10 +6692,12 @@ async fn test_encrypted_chat_streaming_ed25519() {
     let client_pub_bytes = hex::decode(&client_pub_hex).unwrap();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
     let dec_for_response = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
     };
@@ -6663,10 +6910,12 @@ async fn test_encrypted_completions_ed25519() {
     let client_pub_bytes = hex::decode(&client_pub_hex).unwrap();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
     let dec_for_response = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
     };
@@ -6737,12 +6986,14 @@ async fn test_encrypted_signature_covers_plaintext() {
 
     // Context for encrypting request (uses server's pub key)
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
 
     // Context for decrypting response (uses client's pub key, matching what the server sees)
     let dec_for_response = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
     };
@@ -6863,6 +7114,7 @@ async fn test_encrypted_streaming_signature_covers_transformed_bytes() {
     let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
@@ -6971,10 +7223,12 @@ async fn test_encrypted_chat_non_streaming_ecdsa() {
     let client_ecdsa_pub = hex::decode(&client_ecdsa_pub_hex).unwrap();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ecdsa,
         client_pub_key: server_ecdsa_pub,
     };
     let dec_for_response = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ecdsa,
         client_pub_key: client_ecdsa_pub,
     };
@@ -7048,6 +7302,7 @@ async fn test_encrypted_embeddings_ed25519() {
     let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
@@ -7090,6 +7345,7 @@ async fn test_encrypted_embeddings_ed25519() {
         .expect("embedding should be an encrypted string");
     // Decrypt and verify original value
     let dec_ctx = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(&client_pub_hex).unwrap(),
     };
@@ -7126,10 +7382,12 @@ async fn test_encrypted_images_generations_ed25519() {
     let client_pub_bytes = hex::decode(&client_pub_hex).unwrap();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
     let dec_for_response = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
     };
@@ -7200,10 +7458,12 @@ async fn test_encrypted_streaming_completions_ed25519() {
     let client_pub_bytes = hex::decode(&client_pub_hex).unwrap();
 
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };
     let dec_for_response = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
     };
@@ -7544,6 +7804,7 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
     };
 
     let ecdsa_key: [u8; 32] = [
@@ -7591,6 +7852,7 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
         admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(100, 200);
@@ -7957,6 +8219,14 @@ async fn start_ohttp_server_with_relay_limit(
     mock_url: &str,
     relay_limit: Option<routes::ohttp::OhttpRelayLimit>,
 ) -> (String, tokio::task::JoinHandle<()>, Vec<u8>) {
+    start_ohttp_server_with_options(mock_url, relay_limit, None).await
+}
+
+async fn start_ohttp_server_with_options(
+    mock_url: &str,
+    relay_limit: Option<routes::ohttp::OhttpRelayLimit>,
+    cloud_api_url: Option<&str>,
+) -> (String, tokio::task::JoinHandle<()>, Vec<u8>) {
     let base = mock_url.trim_end_matches('/');
 
     let ed25519_key: [u8; 32] = [
@@ -8017,11 +8287,11 @@ async fn start_ohttp_server_with_relay_limit(
         rate_limit_per_second: 100,
         rate_limit_burst_size: 200,
         rate_limit_trust_proxy_headers: true,
-        cloud_api_url: None,
+        cloud_api_url: cloud_api_url.map(str::to_string),
         cloud_api_auth_max_attempts: 1,
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,
-        cloud_api_usage_token: None,
+        cloud_api_usage_token: cloud_api_url.map(|_| "test-usage-token".to_string()),
         usage_report: Default::default(),
         usage_report_transport: Default::default(),
         compose_manager_url: None,
@@ -8101,6 +8371,7 @@ async fn start_ohttp_server_with_relay_limit(
         web_context_search_api_key: None,
         agent_loop_max_iterations: 5,
         web_context_search_timeout_secs: 30,
+        min_e2ee_version: 1,
     };
 
     let ecdsa = signing::EcdsaContext::from_key_bytes(&ecdsa_key).unwrap();
@@ -8139,6 +8410,7 @@ async fn start_ohttp_server_with_relay_limit(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
         admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(100, 200);
@@ -8966,6 +9238,79 @@ async fn test_ohttp_audio_transcriptions_allowed() {
     let body: serde_json::Value = serde_json::from_slice(inner_resp.content()).unwrap();
     assert_eq!(body["id"], "trans-ohttp");
     assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_ohttp_direct_audio_verbose_duration_is_billed() {
+    let backend = MockServer::start().await;
+    let cloud_api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/check_api_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "organization_id": "org-test",
+            "workspace_id": "ws-test",
+            "api_key_id": "key-test"
+        })))
+        .mount(&cloud_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/internal/usage"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&cloud_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .and(wiremock::matchers::body_string_contains("verbose_json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "text": "synthetic",
+            "duration": 1.25,
+            "language": "en",
+            "segments": []
+        })))
+        .mount(&backend)
+        .await;
+    let (base_url, server_handle, config_bytes) =
+        start_ohttp_server_with_options(&backend.uri(), None, Some(&cloud_api.uri())).await;
+
+    let boundary = "----OhttpVerboseAudioBoundary";
+    let multipart_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntest-model\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nsynthetic-audio\r\n--{boundary}--\r\n"
+    );
+    let mut inner_req = bhttp::Message::request(
+        b"POST".to_vec(),
+        b"https".to_vec(),
+        b"localhost".to_vec(),
+        b"/v1/audio/transcriptions".to_vec(),
+    );
+    inner_req.put_header(
+        "content-type",
+        format!("multipart/form-data; boundary={boundary}").as_bytes(),
+    );
+    inner_req.put_header("authorization", "Bearer sk-test-valid-key-12345678901");
+    inner_req.write_content(multipart_body.into_bytes());
+
+    let (enc_request, client_response) = ohttp_encrypt_request(&config_bytes, &inner_req);
+    let response = reqwest::Client::new()
+        .post(format!("{base_url}/ohttp"))
+        .header("content-type", "message/ohttp-req")
+        .body(enc_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let inner_resp = ohttp_decrypt_response(client_response, &response.bytes().await.unwrap());
+    assert_eq!(inner_resp.control().status().unwrap().code(), 200);
+    let body: serde_json::Value = serde_json::from_slice(inner_resp.content()).unwrap();
+    assert_eq!(body["duration"], 1.25);
+    wait_for_usage_request(&cloud_api, 1).await;
+    let usage_reqs = get_usage_requests(&cloud_api).await;
+    assert_eq!(usage_reqs.len(), 1);
+    assert_eq!(usage_reqs[0]["duration_seconds"], 2);
 
     server_handle.abort();
 }
@@ -10350,6 +10695,7 @@ async fn test_e2ee_v3_authenticates_before_upstream_and_forces_response_encrypti
             ed25519: signing::Ed25519Context::from_key_bytes(&secret).unwrap(),
         };
         let response_ctx = EncryptionContext {
+            version: 3,
             algo: if algo == "ecdsa" {
                 EncryptionAlgo::Ecdsa
             } else {
@@ -10697,6 +11043,7 @@ async fn guard_runs_on_the_decrypted_body_of_an_encrypted_request() {
     let client_pair = test_client_signing_pair();
     let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(test_ed25519_pub_key_hex()).unwrap(),
     };
@@ -11088,6 +11435,7 @@ async fn backend_lora_embeddings_signature_covers_original_request() {
     let client_pair = test_client_signing_pair();
     let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(test_ed25519_pub_key_hex()).unwrap(),
     };
@@ -11391,6 +11739,7 @@ async fn size_tier_is_computed_from_the_decrypted_prompt() {
     let mock = MockServer::start().await;
     let client_pair = test_client_signing_pair();
     let enc_for_request = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(test_ed25519_pub_key_hex()).unwrap(),
     };
@@ -12324,6 +12673,7 @@ async fn decrypted_bodies_reach_the_upstream_with_data_urls_only() {
     let server_pub_bytes = hex::decode(test_ed25519_pub_key_hex()).unwrap();
     let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
     let enc = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
     };

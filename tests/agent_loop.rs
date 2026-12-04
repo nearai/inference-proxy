@@ -163,6 +163,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
         web_context_search_api_key: brave_url.map(|_| "brave-test-key".to_string()),
         agent_loop_max_iterations: 3,
         web_context_search_timeout_secs: 5,
+        min_e2ee_version: 1,
     };
 
     let ecdsa_key: [u8; 32] = [
@@ -210,6 +211,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
         admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
     let rate_limiter = rate_limit::build_rate_limiter(1000, 2000);
@@ -1352,207 +1354,64 @@ async fn mid_stream_error_chunk_skips_done_and_signature() {
     );
 }
 
-/// Reviewer #5: when E2EE is active, `delta.nearai_tool_result.output`
-/// must be encrypted even without `X-Encrypt-All-Fields`. The agent loop
-/// is the privacy-sensitive path; the search output must travel encrypted
-/// alongside the rest of the stream.
+/// Legacy field-level E2EE (v1-v3) does not bind the `tools` array to the
+/// client's encrypted prompt, so `web_context_search` must be refused with 400
+/// before invoking the upstream model or the search endpoint.
 #[tokio::test]
-async fn e2ee_without_encrypt_all_fields_encrypts_tool_result() {
-    use vllm_proxy_rs::encryption;
-
+async fn v3_rejects_web_context_search() {
     let upstream = MockServer::start().await;
     let brave = MockServer::start().await;
 
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_raw(
-                    upstream_tool_call_sse("chatcmpl-E2EE", "rust"),
-                    "text/event-stream",
-                ),
-        )
-        .up_to_n_times(1)
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
         .mount(&upstream)
         .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_raw(
-                    upstream_final_answer_sse("chatcmpl-E2EE"),
-                    "text/event-stream",
-                ),
-        )
-        .mount(&upstream)
-        .await;
-    // The tool's `count` reaches the search call on the E2EE path too.
     Mock::given(method("GET"))
         .and(path("/res/v1/llm/context"))
-        .and(query_param("count", "3"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(brave_context_json()))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
         .mount(&brave)
         .await;
 
     let brave_url = format!("{}/res/v1/llm/context", brave.uri());
     let app = build_agent_loop_app(&upstream.uri(), Some(&brave_url));
 
-    // Test client keypair — different from the server keys baked into
-    // build_agent_loop_app so the directionality is meaningful.
-    let client_ecdsa: [u8; 32] = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
-        0x1f, 0x20,
-    ];
-    let client_ed25519: [u8; 32] = [
-        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
-        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
-        0x3f, 0x40,
-    ];
-    let client_pair = signing::SigningPair {
-        ecdsa: signing::EcdsaContext::from_key_bytes(&client_ecdsa).unwrap(),
-        ed25519: signing::Ed25519Context::from_key_bytes(&client_ed25519).unwrap(),
-    };
-    let client_pub_hex = client_pair.ed25519.signing_public_key.clone();
-    let client_pub_bytes = hex::decode(&client_pub_hex).unwrap();
-
-    // Server public key (matches the fixed keys in build_agent_loop_app).
-    let server_ed25519: [u8; 32] = [
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ];
-    let server_ed25519_ctx = signing::Ed25519Context::from_key_bytes(&server_ed25519).unwrap();
-    let server_pub_bytes = hex::decode(&server_ed25519_ctx.signing_public_key).unwrap();
-
-    // Client encrypts the user message with the server's pub key — without
-    // X-Encrypt-All-Fields, so the encryption flag should not be required
-    // for the agent loop's tool result to be encrypted.
-    let enc_for_request = encryption::EncryptionContext {
-        algo: encryption::EncryptionAlgo::Ed25519,
-        client_pub_key: server_pub_bytes,
-    };
-    let dec_for_response = encryption::EncryptionContext {
-        algo: encryption::EncryptionAlgo::Ed25519,
-        client_pub_key: client_pub_bytes,
-    };
-    let encrypted_content = encryption::encrypt_request_field(
-        "hello",
-        &enc_for_request,
-        &client_pair,
-        "messages[].content",
-    )
-    .unwrap();
-
+    let client_key = signing::Ed25519Context::from_key_bytes(&[42; 32]).unwrap();
     let request_body = serde_json::json!({
         "model": "test-model",
         "stream": true,
-        "messages": [{"role": "user", "content": encrypted_content}],
+        "messages": [{"role": "user", "content": "deadbeef"}],
         "tools": [{"type": "web_context_search", "count": 3}],
     });
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("authorization", "Bearer test-token")
                 .header("content-type", "application/json")
-                .header("x-encryption-version", "3")
                 .header("x-signing-algo", "ed25519")
-                .header("x-client-pub-key", &client_pub_hex)
-                // NOTE: deliberately NOT setting `x-encrypt-all-fields`.
+                .header("x-client-pub-key", &client_key.signing_public_key)
+                .header("x-encryption-version", "3")
                 .body(Body::from(request_body.to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "E2EE v3 + web_context_search must be rejected"
+    );
     let body = body_to_string(response).await;
-
-    // ── nearai_tool_result.output must be encrypted ──────────────────
-    let tool_result_chunk = body
-        .lines()
-        .find(|l| l.contains("nearai_tool_result"))
-        .expect("expected a nearai_tool_result chunk in the stream");
-    let data = tool_result_chunk
-        .strip_prefix("data: ")
-        .expect("data: prefix");
-    let parsed: serde_json::Value = serde_json::from_str(data).expect("parse chunk JSON");
-    let output = parsed["choices"][0]["delta"]["nearai_tool_result"]["output"]
-        .as_str()
-        .expect("output field is a string");
     assert!(
-        !output.contains("Example A") && !output.contains("First snippet"),
-        "tool result output was sent plaintext under E2EE: {output}"
+        body.contains("web_context_search is not supported with E2EE v3"),
+        "unexpected error for v3: {body}"
     );
-    let decrypted_output =
-        encryption::decrypt_string(output, &dec_for_response, &client_pair).expect("decrypt");
-    assert!(decrypted_output.contains("Example A"));
-    assert!(decrypted_output.contains("First snippet"));
-
-    // ── tool_calls[].function.{name,arguments} must also be encrypted
-    // even though the client never sent X-Encrypt-All-Fields. The
-    // arguments field holds the model-generated search query, which is the
-    // same privacy class as the user's original prompt.
-    //
-    // (Note: the synthetic `nearai_tool_result` envelope legitimately
-    // contains a plaintext `name` field identifying which server-side tool
-    // ran. That's metadata, not user data — its value is a fixed string
-    // controlled by the proxy. Sensitive fields on the envelope —
-    // `output` — are encrypted, checked above.)
-
-    // Find a chunk carrying the assembled tool_call function args. The
-    // upstream emits the args delta on its own chunk; the encrypt path
-    // replaces the string in-place so the chunk still has the field shape
-    // but its value is ciphertext.
-    let chunks: Vec<serde_json::Value> = body
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|s| *s != "[DONE]")
-        .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .collect();
-
-    let args_ciphertext = chunks
-        .iter()
-        .find_map(|chunk| {
-            chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
-                .as_str()
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .expect("expected a tool_calls function.arguments chunk");
-    assert!(
-        !args_ciphertext.contains("query") && !args_ciphertext.contains("rust"),
-        "function.arguments was sent plaintext under E2EE: {args_ciphertext}"
-    );
-    let decrypted_args =
-        encryption::decrypt_string(&args_ciphertext, &dec_for_response, &client_pair)
-            .expect("decrypt arguments");
-    assert!(
-        decrypted_args.contains(r#""query":"rust""#),
-        "decrypted args did not match expected query: {decrypted_args}"
-    );
-
-    // function.name on the model-generated tool_call should also be
-    // ciphertext (round-trips to "web_context_search").
-    let name_ciphertext = chunks
-        .iter()
-        .find_map(|chunk| {
-            chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"]
-                .as_str()
-                .map(|s| s.to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .expect("expected a tool_calls function.name chunk");
-    assert_ne!(name_ciphertext, "web_context_search");
-    let decrypted_name =
-        encryption::decrypt_string(&name_ciphertext, &dec_for_response, &client_pair)
-            .expect("decrypt name");
-    assert_eq!(decrypted_name, "web_context_search");
 }
 
 // ── second-round review regression tests ────────────────────────────
@@ -1865,7 +1724,7 @@ async fn interrupted_agent_loop_reports_usage_without_signature() {
     // called — the single turn finishes with "stop", not a tool call.
     let app = build_agent_loop_app_with_cloud(
         &upstream.uri(),
-        Some("http://brave.invalid/res/v1/llm/context"),
+        Some("https://api.search.brave.com/res/v1/llm/context"),
         Some(&cloud_api.uri()),
     );
     let app_for_sig = app.clone();
@@ -2100,7 +1959,7 @@ async fn direct_key_agent_loop_failure_after_headers_bills_partial_usage_once() 
 
     let app = build_agent_loop_app_with_cloud_and_idle(
         &upstream_url,
-        Some("http://brave.invalid/res/v1/llm/context"),
+        Some("https://api.search.brave.com/res/v1/llm/context"),
         Some(&cloud_api.uri()),
         1,
     );
@@ -2158,7 +2017,7 @@ async fn direct_key_agent_loop_without_usage_sends_no_report() {
 
     let app = build_agent_loop_app_with_cloud_and_idle(
         &upstream_url,
-        Some("http://brave.invalid/res/v1/llm/context"),
+        Some("https://api.search.brave.com/res/v1/llm/context"),
         Some(&cloud_api.uri()),
         1,
     );

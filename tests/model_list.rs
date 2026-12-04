@@ -217,6 +217,7 @@ fn single_model_state(process: model_list::Process<'_>) -> AppState {
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         usage_report_delivery: usage_report::UsageReportDelivery::new(config.usage_report.clone()),
+        e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
         config,
     }
 }
@@ -1837,6 +1838,7 @@ async fn encrypted_system_messages_are_merged_after_they_are_decrypted() {
     };
     // The client encrypts for the gateway's key.
     let for_gateway = encryption::EncryptionContext {
+        version: 3,
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(&gateway.state.signing.ed25519.signing_public_key).unwrap(),
     };

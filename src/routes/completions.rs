@@ -10,7 +10,9 @@ use crate::encryption::{self, Endpoint};
 use crate::error::AppError;
 use crate::model_metrics::ModelRequest;
 use crate::proxy::{self, make_usage_reporter_for, ProxyOpts, ResponseShape, UsageType};
-use crate::routes::chat::{read_body_with_limit, resolve_request_hash_for_signing};
+use crate::routes::chat::{
+    read_body_with_limit, resolve_request_hash_for_signing, trusted_include_usage,
+};
 use crate::routes::completion_placement::place_completion;
 use crate::routes::ROUTE_COMPLETIONS;
 use crate::{AppState, RequestStart, TracingIds};
@@ -51,16 +53,84 @@ async fn serve(
     let request_body = read_body_with_limit(body, state.config.max_request_size).await?;
 
     let mut request_json = proxy::parse_json_object(&request_body)?;
-    // On the direct `sk-` path the backend assigns its own id. Trusted
-    // gateway traffic is unaffected.
-    if auth.cloud_api_key.is_some() {
-        proxy::strip_client_request_ids(&mut request_json);
-    }
 
     // See the chat route: the process's one model, or the list entry the
     // body's `model` names.
     let model = crate::model_list::model_for(&state, &request_json)?;
     *counted_as = ModelRequest::of(model.label, ROUTE_COMPLETIONS);
+
+    // Extract encryption context from headers and enforce configured floor.
+    let enc_ctx = encryption::extract_encryption_context_with_min_version(
+        &headers,
+        state.config.min_e2ee_version,
+    )?;
+    let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
+
+    let original_request_hash = Some(resolve_request_hash_for_signing(&request_body));
+
+    // Decrypt request payload before mutating proxy-controlled fields (see chat route).
+    let active_enc = match enc_ctx {
+        Some(ctx) => Some(encryption::decrypt_request(
+            &mut request_json,
+            Endpoint::Completions,
+            ctx,
+            &state.signing,
+            &state.e2ee_replay_cache,
+        )?),
+        None => None,
+    };
+
+    let replay_enc = active_enc.clone();
+    let is_v4 = active_enc
+        .as_ref()
+        .is_some_and(encryption::ActiveEncryption::is_v4);
+    let result = completions_post_decrypt(
+        state.clone(),
+        auth,
+        tracing_ids,
+        request_start,
+        headers,
+        request_json,
+        model,
+        original_request_hash,
+        active_enc,
+        counted_as,
+    )
+    .await;
+    match result {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            if let Some(ref enc) = replay_enc {
+                if err.is_guaranteed_pre_execution_failure() {
+                    enc.release_replay();
+                } else {
+                    enc.commit_replay();
+                }
+            }
+            Err(err.for_encrypted_v4_post_decrypt(is_v4))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn completions_post_decrypt(
+    state: AppState,
+    auth: RequireAuth,
+    tracing_ids: TracingIds,
+    request_start: Option<Extension<RequestStart>>,
+    headers: HeaderMap,
+    mut request_json: serde_json::Value,
+    model: crate::model_list::ModelView<'_>,
+    original_request_hash: Option<String>,
+    active_enc: Option<encryption::ActiveEncryption>,
+    counted_as: &mut Option<ModelRequest>,
+) -> Result<Response, AppError> {
+    let is_v4 = active_enc
+        .as_ref()
+        .is_some_and(encryption::ActiveEncryption::is_v4);
+
+    // Strip client-supplied engine request id fields after hashing and decrypting.
+    proxy::strip_client_request_ids(&mut request_json);
 
     // Engine `priority`: the proxy decides it (trusted callers may set it via
     // header; any client value is discarded).
@@ -71,26 +141,18 @@ async fn serve(
         state.config.priority_lower_first,
     );
     // Engine prompt-cache namespace; see the chat route.
-    crate::cache_salt::apply(&mut request_json, &auth)?;
-
-    // Extract encryption context from headers
-    let enc_ctx = encryption::extract_encryption_context(&headers)?;
-    let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
-
-    let original_request_hash = Some(resolve_request_hash_for_signing(
-        &headers,
-        &request_body,
-        auth.cloud_api_key.is_none(),
-    ));
-
-    // Decrypt request fields if encryption is active
-    if let Some(ref ctx) = enc_ctx {
-        encryption::decrypt_request_fields(
+    if is_v4 {
+        let seed = active_enc
+            .as_ref()
+            .and_then(encryption::ActiveEncryption::v4_cache_isolation_seed);
+        crate::cache_salt::apply_for_e2ee_v4(
             &mut request_json,
-            Endpoint::Completions,
-            ctx,
-            &state.signing,
+            &headers,
+            &auth,
+            seed.as_ref().map(|s| s.as_slice()),
         )?;
+    } else {
+        crate::cache_salt::apply(&mut request_json, &headers, &auth)?;
     }
     // See the chat route: the check runs on the body that is forwarded.
     crate::model_list::guard_request_body(
@@ -131,7 +193,9 @@ async fn serve(
     // on every chunk, making an interrupted stream billable (nearai/infra#98).
     // include_usage alone only emits usage in the final chunk, which a stream
     // interrupted before [DONE] never reaches.
-    if auth.cloud_api_key.is_some() && is_stream {
+    let force_stream_usage = auth.cloud_api_key.is_some()
+        || trusted_include_usage(&headers, auth.cloud_api_key.is_none());
+    if force_stream_usage && is_stream {
         let stream_opts = request_json
             .get("stream_options")
             .and_then(|v| v.as_object())
@@ -147,22 +211,20 @@ async fn serve(
         serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
 
     // Build encryption transforms if active
-    let (response_transform, chunk_transform) = if let Some(ctx) = enc_ctx {
+    let proxy_replay_enc = active_enc.clone();
+    let (response_transform, chunk_transform, stream_end_transform) = if let Some(enc) = active_enc
+    {
         let signing = state.signing.clone();
-        (
-            Some(encryption::make_response_transform(
-                Endpoint::Completions,
-                ctx.clone(),
-                signing.clone(),
-            )),
-            Some(encryption::make_chunk_transform(
-                Endpoint::Completions,
-                ctx,
-                signing,
-            )),
-        )
+        let response_tx = encryption::make_active_response_transform(
+            Endpoint::Completions,
+            enc.clone(),
+            signing.clone(),
+        );
+        let (chunk_tx, end_tx) =
+            encryption::make_active_stream_transforms(Endpoint::Completions, enc, signing);
+        (Some(response_tx), Some(chunk_tx), end_tx)
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     // Long-context tier and lane admission (gateway mode), see the chat
@@ -200,6 +262,8 @@ async fn serve(
         request_hash: original_request_hash,
         response_transform,
         chunk_transform,
+        stream_end_transform,
+        replay_enc: proxy_replay_enc,
         backend_guard: Some(placed.backend_guard),
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
         sse_keepalive_secs: state.config.sse_keepalive_secs,

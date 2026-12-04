@@ -259,7 +259,7 @@ fn v3_encrypts_json_and_stream_fields_regardless_of_flag() {
 #[test]
 fn malformed_version_does_not_select_legacy() {
     let vector = vectors().remove(0);
-    for version in ["invalid", "", "1", "2", "4"] {
+    for version in ["invalid", "", "1", "2", "5"] {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-signing-algo", "ecdsa".parse().unwrap());
         headers.insert(
@@ -269,6 +269,21 @@ fn malformed_version_does_not_select_legacy() {
         headers.insert("x-encryption-version", version.parse().unwrap());
         assert!(extract_encryption_context(&headers).is_err());
     }
+}
+
+#[test]
+fn duplicate_versions_and_v3_below_configured_floor_are_rejected() {
+    let vector = vectors().remove(0);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-signing-algo", "ecdsa".parse().unwrap());
+    headers.insert(
+        "x-client-pub-key",
+        vector["reply_public"].as_str().unwrap().parse().unwrap(),
+    );
+    headers.insert("x-encryption-version", "3".parse().unwrap());
+    assert!(extract_encryption_context_with_min_version(&headers, 4).is_err());
+    headers.append("x-encryption-version", "4".parse().unwrap());
+    assert!(extract_encryption_context(&headers).is_err());
 }
 
 #[test]

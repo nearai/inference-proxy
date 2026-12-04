@@ -58,15 +58,11 @@ pub(crate) fn select_signer(
     hex::decode_to_slice(pin, &mut pinned_key)
         .map_err(|_| AppError::BadRequest("Invalid Ed25519 model public key".into()))?;
 
-    let Some(signer) = available_signer else {
-        return Err(AppError::EphemeralModelKeyUnavailable);
-    };
-
-    if pinned_key.as_slice() != signer.signing_address_bytes {
-        return Err(AppError::StaleModelKey {
+    let signer = available_signer
+        .filter(|signer| pinned_key.as_slice() == signer.signing_address_bytes)
+        .ok_or_else(|| AppError::StaleModelKey {
             fingerprint: hex::encode(Sha256::digest(pinned_key)),
-        });
-    }
+        })?;
 
     Ok(Some(Arc::clone(signer)))
 }

@@ -2658,7 +2658,7 @@ async fn ephemeral_key_mode_rejects_invalid_or_retired_keys_before_inference() {
             "feature disabled",
             &disabled,
             with_key_mode(request(chat, "4"), Some(&active)),
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::CONFLICT,
         ),
         (
             "ciphertext for the retired key relabeled with the active pin",
@@ -2681,6 +2681,18 @@ async fn ephemeral_key_mode_rejects_invalid_or_retired_keys_before_inference() {
             .await
             .unwrap();
         assert_eq!(response.status(), status, "{name}");
+        if status == StatusCode::CONFLICT {
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["code"], "stale_model_key", "{name}");
+            assert_eq!(
+                error["error"]["key_fingerprint"],
+                sha256_hex(&active.signing_address_bytes),
+                "{name}",
+            );
+        }
     }
 
     assert_eq!(upstream_calls.load(Ordering::SeqCst), 0);

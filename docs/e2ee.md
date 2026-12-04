@@ -58,7 +58,7 @@ tls_binding = 0x00
 For a request, use the exact model ID bound by the quote, send
 `X-Key-Mode: ephemeral`, and pin the attested Ed25519 public key in
 `X-Model-Pub-Key`, in addition to the regular v4 headers.
-The proxy rejects a mismatched pin with HTTP 409 and
+The proxy rejects a pin it can no longer serve with HTTP 409 and
 `error.code = "stale_model_key"`. Refresh evidence before retrying. The
 proxy does not fall back to the default key. Fetch receipts with
 `signing_algo=ed25519` and verify against the attestation used for the

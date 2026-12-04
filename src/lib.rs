@@ -100,4 +100,6 @@ pub struct AppState {
     /// In-flight limit for `/v1/rerank` (`rerank_limit.rs`): per workspace
     /// for Cloud API keys, one shared pool for config tokens.
     pub rerank_limiter: Arc<rerank_limit::RerankLimiter>,
+    /// Bounded TTL replay cache for E2EE v4 `(canonical_reply_key, request_nonce)`.
+    pub e2ee_replay_cache: Arc<encryption::E2eeReplayCache>,
 }

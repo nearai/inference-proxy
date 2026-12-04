@@ -2,6 +2,7 @@ pub mod attestation;
 pub mod chat;
 mod completion_placement;
 pub mod completions;
+pub mod decide;
 pub mod health;
 pub mod internal;
 pub mod metrics;
@@ -26,6 +27,7 @@ pub const ROUTE_V1_MODELS: &str = "/v1/models";
 pub const ROUTE_ATTESTATION_REPORT: &str = "/v1/attestation/report";
 pub const ROUTE_CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 pub const ROUTE_COMPLETIONS: &str = "/v1/completions";
+pub const ROUTE_DECIDE_BATCH: &str = "/decide/batch";
 pub const ROUTE_TOKENIZE: &str = "/v1/tokenize";
 pub const ROUTE_EMBEDDINGS: &str = "/v1/embeddings";
 pub const ROUTE_RERANK: &str = "/v1/rerank";
@@ -39,6 +41,23 @@ pub const ROUTE_INTERNAL_GPU_EVIDENCE: &str = "/internal/gpu_evidence";
 pub const ROUTE_OHTTP_WELL_KNOWN: &str = "/.well-known/ohttp-gateway";
 pub const ROUTE_OHTTP_CONFIG: &str = "/v1/ohttp/config";
 pub const ROUTE_OHTTP_RELAY: &str = "/ohttp";
+
+/// Response header advertising that this proxy hashes exact wire request bodies
+/// (no `X-Request-Hash` override) and honors `X-NearAI-Include-Usage` and
+/// `X-NearAI-Cache-Salt` from trusted gateways forwarding raw client bodies.
+pub const VERBATIM_REQUEST_HEADER: &str = "x-nearai-verbatim-request";
+
+async fn verbatim_request_capability_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static(VERBATIM_REQUEST_HEADER),
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response
+}
 
 /// What a POST route does with the client body. Every POST route is declared
 /// in [`POST_ROUTES`] with one of these, so a new route has to say how its
@@ -54,12 +73,23 @@ pub enum ClientBody {
     OptOut(&'static str),
 }
 
-/// One POST route: its path, what happens to its body, whether gateway list
-/// mode serves it, and its handler.
+/// Which processes serve a POST route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServedBy {
+    /// A process that serves one model.
+    SingleModel,
+    /// Every process: one model, or a gateway's list.
+    Every,
+    /// A gateway whose list has a model with a `decide_batch` backend.
+    DecideBatchGateway,
+}
+
+/// One POST route: its path, what happens to its body, which processes serve
+/// it, and its handler.
 pub struct PostRoute {
     pub path: &'static str,
     pub body: ClientBody,
-    pub in_model_list: bool,
+    pub served_by: ServedBy,
     handler: fn() -> MethodRouter<AppState>,
 }
 
@@ -69,49 +99,58 @@ pub const POST_ROUTES: &[PostRoute] = &[
     PostRoute {
         path: ROUTE_CHAT_COMPLETIONS,
         body: ClientBody::Forwarded,
-        in_model_list: true,
+        served_by: ServedBy::Every,
         handler: || post(chat::chat_completions),
     },
     PostRoute {
         path: ROUTE_COMPLETIONS,
         body: ClientBody::Forwarded,
-        in_model_list: true,
+        served_by: ServedBy::Every,
         handler: || post(completions::completions),
+    },
+    PostRoute {
+        path: ROUTE_DECIDE_BATCH,
+        body: ClientBody::OptOut(
+            "not an engine body: it goes as the bytes received to the one decision backend \
+             the operator configured, whose own request schema decides what it accepts",
+        ),
+        served_by: ServedBy::DecideBatchGateway,
+        handler: || post(decide::decide_batch),
     },
     PostRoute {
         path: ROUTE_TOKENIZE,
         body: ClientBody::Forwarded,
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(passthrough::tokenize),
     },
     PostRoute {
         path: ROUTE_EMBEDDINGS,
         body: ClientBody::Forwarded,
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(passthrough::embeddings),
     },
     PostRoute {
         path: ROUTE_RERANK,
         body: ClientBody::Forwarded,
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(passthrough::rerank),
     },
     PostRoute {
         path: ROUTE_SCORE,
         body: ClientBody::Forwarded,
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(passthrough::score),
     },
     PostRoute {
         path: ROUTE_PRIVACY_CLASSIFY,
         body: ClientBody::Forwarded,
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(privacy::classify),
     },
     PostRoute {
         path: ROUTE_IMAGES_GENERATIONS,
         body: ClientBody::Forwarded,
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(passthrough::images_generations),
     },
     // Multipart upload routes: axum's `Multipart` extractor enforces the
@@ -128,7 +167,7 @@ pub const POST_ROUTES: &[PostRoute] = &[
              (none takes a URL; media arrives as uploaded bytes), each field passes \
              `RequestGuardConfig::keep_form_field` and the image bounds",
         ),
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(passthrough::images_edits).layer(DefaultBodyLimit::disable()),
     },
     PostRoute {
@@ -138,7 +177,7 @@ pub const POST_ROUTES: &[PostRoute] = &[
              forwarded (none takes a URL; audio arrives as uploaded bytes), each field passes \
              `RequestGuardConfig::keep_form_field`",
         ),
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(passthrough::audio_transcriptions).layer(DefaultBodyLimit::disable()),
     },
     // Internal — sibling proxies on the same host call this when
@@ -149,7 +188,7 @@ pub const POST_ROUTES: &[PostRoute] = &[
             "not forwarded to an engine: the typed body (a nonce) only drives local GPU \
              evidence collection",
         ),
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(internal::gpu_evidence),
     },
     // OHTTP Gateway (RFC 9458) — POST /ohttp is unauthenticated; auth may be
@@ -162,14 +201,17 @@ pub const POST_ROUTES: &[PostRoute] = &[
              (`validated_loopback_url`: chat, completions, transcriptions), so it gets that \
              route's checks",
         ),
-        in_model_list: false,
+        served_by: ServedBy::SingleModel,
         handler: || post(ohttp::ohttp_relay),
     },
 ];
 
-fn with_post_routes(mut router: Router<AppState>, model_list: bool) -> Router<AppState> {
+fn with_post_routes(
+    mut router: Router<AppState>,
+    serves: impl Fn(ServedBy) -> bool,
+) -> Router<AppState> {
     for route in POST_ROUTES {
-        if !model_list || route.in_model_list {
+        if serves(route.served_by) {
             router = router.route(route.path, (route.handler)());
         }
     }
@@ -222,21 +264,21 @@ pub fn build_app(state: AppState) -> Router {
 /// The router for `state`: every route for a process that serves one model,
 /// the model-list subset in gateway list mode.
 pub fn build_router_for(state: &AppState) -> Router<AppState> {
-    if state.models.is_some() {
-        build_model_list_router()
-    } else {
-        build_router()
+    match &state.models {
+        Some(models) => build_model_list_router(models.decide_batch().is_some()),
+        None => build_router(),
     }
 }
 
 /// Gateway list mode (`model_list.rs`): only what is defined for several
 /// models — chat completions, completions, the models document, health,
-/// metrics and the version. The other inference routes (tokenize, embeddings,
+/// metrics and the version — and, when `decide_batch` says a listed model has
+/// a backend for it, `POST /decide/batch`. The other inference routes (tokenize, embeddings,
 /// rerank, score, images, audio, privacy), the engine metrics passthrough,
 /// attestation, signatures and OHTTP all assume the one model, backend pool
 /// and signing identity of a single-model process, so here they are the same
 /// 404 as any undeclared route.
-pub fn build_model_list_router() -> Router<AppState> {
+pub fn build_model_list_router(decide_batch: bool) -> Router<AppState> {
     let router = Router::new()
         .route(ROUTE_VERSION, get(health::version))
         .route(ROUTE_HEALTHZ, get(health::healthz))
@@ -245,7 +287,15 @@ pub fn build_model_list_router() -> Router<AppState> {
             get(crate::metrics_middleware::prometheus_metrics_handler),
         )
         .route(ROUTE_V1_MODELS, get(metrics::models));
-    with_post_routes(router, true).fallback(unknown_route)
+    with_post_routes(router, |served_by| match served_by {
+        ServedBy::Every => true,
+        ServedBy::DecideBatchGateway => decide_batch,
+        ServedBy::SingleModel => false,
+    })
+    .fallback(unknown_route)
+    .layer(axum::middleware::from_fn(
+        verbatim_request_capability_middleware,
+    ))
 }
 
 pub fn build_router() -> Router<AppState> {
@@ -273,11 +323,16 @@ pub fn build_router() -> Router<AppState> {
     // Authenticated endpoints, the internal route and the OHTTP relay.
     // Direct access gets the deprecation headers (`direct_deprecation`); list
     // mode only runs as a gateway lane, so it has no such layer.
-    with_post_routes(router, false)
-        .fallback(unknown_route)
-        .layer(axum::middleware::from_fn(
-            crate::direct_deprecation::notice_middleware,
-        ))
+    with_post_routes(router, |served_by| {
+        served_by != ServedBy::DecideBatchGateway
+    })
+    .fallback(unknown_route)
+    .layer(axum::middleware::from_fn(
+        crate::direct_deprecation::notice_middleware,
+    ))
+    .layer(axum::middleware::from_fn(
+        verbatim_request_capability_middleware,
+    ))
 }
 
 #[cfg(test)]
@@ -326,12 +381,20 @@ mod tests {
                 assert!(reason.len() > 20, "{}", route.path);
             }
         }
-        // Gateway list mode serves chat and completions only.
-        let list: Vec<&str> = POST_ROUTES
-            .iter()
-            .filter(|r| r.in_model_list)
-            .map(|r| r.path)
-            .collect();
+        // Gateway list mode serves chat and completions, and decision batches
+        // when a listed model has a backend for them.
+        let served_by = |wanted: ServedBy| -> Vec<&str> {
+            POST_ROUTES
+                .iter()
+                .filter(|r| r.served_by == wanted)
+                .map(|r| r.path)
+                .collect()
+        };
+        assert_eq!(
+            served_by(ServedBy::DecideBatchGateway),
+            [ROUTE_DECIDE_BATCH]
+        );
+        let list = served_by(ServedBy::Every);
         assert_eq!(list, [ROUTE_CHAT_COMPLETIONS, ROUTE_COMPLETIONS]);
     }
 }

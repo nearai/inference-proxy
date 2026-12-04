@@ -16,6 +16,8 @@ fn process() -> ProcessSettings {
         admission_backpressure_secs: 10,
         admission_retry_after_secs: 2,
         bills_usage: true,
+        checks_keys: true,
+        own_tokens: Vec::new(),
     }
 }
 
@@ -398,6 +400,7 @@ fn a_listed_model_takes_its_own_capacity_and_discount_and_nothing_else() {
                 capacity_concurrency: 64,
                 capacity_requests_per_minute: 600,
                 discount_to_user: Some(0.2),
+                decide_batch: None,
             },
             // Nothing declared and the list price: no process-level value.
             ListedModelConfig {
@@ -405,6 +408,7 @@ fn a_listed_model_takes_its_own_capacity_and_discount_and_nothing_else() {
                 capacity_concurrency: 0,
                 capacity_requests_per_minute: 0,
                 discount_to_user: None,
+                decide_batch: None,
             },
         ]
     );
@@ -478,6 +482,215 @@ fn a_listed_model_is_validated_like_an_entry_and_has_no_backend_keys() {
     // The model is named in the error, as for a served entry.
     let error = listed_error_of(serde_json::json!([{"id": "m2", "discount_to_user": 1}]));
     assert!(error.contains("listed model \"m2\""), "{error}");
+}
+
+/// A listed model `id` with a `decide_batch` block, changed by `extra`.
+fn decider(id: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "id": id,
+        "capacity_concurrency": 8,
+        "decide_batch": {
+            "backend_url": "https://decider.example/",
+            "backend_token_env": "VLLM_BACKEND_TOKEN_BETA"
+        }
+    });
+    entry
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    entry
+}
+
+#[test]
+fn a_listed_model_can_be_bound_to_the_decision_route() {
+    let listed = listed_of(serde_json::json!([
+        {"id": "other"},
+        decider("decider", serde_json::json!({}))
+    ]))
+    .unwrap();
+    assert!(listed[0].decide_batch.is_none());
+    let backend = listed[1].decide_batch.as_ref().unwrap();
+    assert_eq!(backend.backend_url, "https://decider.example");
+    assert_eq!(backend.backend_token, "beta-secret");
+    assert!(!format!("{listed:?}").contains("beta-secret"));
+
+    // Without TLS only to this host.
+    for url in [
+        "http://127.0.0.1:8010",
+        "http://[::1]:8010",
+        "http://localhost:8010",
+    ] {
+        let backend = serde_json::json!({"backend_url": url,
+                                         "backend_token_env": "VLLM_BACKEND_TOKEN_BETA"});
+        listed_of(serde_json::json!([decider(
+            "decider",
+            serde_json::json!({"decide_batch": backend})
+        )]))
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_decision_backend_that_could_not_be_used_safely_is_refused() {
+    let backend = |url: &str, token_env: &str| serde_json::json!({"decide_batch": {"backend_url": url, "backend_token_env": token_env}});
+    const TOKEN: &str = "VLLM_BACKEND_TOKEN_BETA";
+    for (extra, expected) in [
+        // What is declared is what is enforced, so it has to be declared.
+        (
+            serde_json::json!({"capacity_concurrency": null}),
+            "`decide_batch` needs `capacity_concurrency`",
+        ),
+        (
+            serde_json::json!({"capacity_concurrency": 0}),
+            "`decide_batch` needs `capacity_concurrency`",
+        ),
+        (backend("http://decider.example", TOKEN), "must be https"),
+        (
+            backend("http://localhost.decider.example", TOKEN),
+            "must be https",
+        ),
+        (
+            backend("https://user:pass@decider.example", TOKEN),
+            "must not carry credentials",
+        ),
+        (
+            backend("https://decider.example?a=b", TOKEN),
+            "without a query or fragment",
+        ),
+        (backend("decider.example", TOKEN), "not an http(s) URL"),
+        (
+            backend("https://decider.example", "VLLM_BACKEND_TOKEN_UNSET"),
+            "which is not set",
+        ),
+        (
+            backend("https://decider.example", "VLLM_BACKEND_TOKEN_BLANK"),
+            "which is not set",
+        ),
+        // Another secret of the process, or the token itself.
+        (
+            backend("https://decider.example", "CLOUD_API_USAGE_TOKEN"),
+            "must be the name of an environment variable",
+        ),
+        (
+            serde_json::json!({"decide_batch": {"backend_url": "https://decider.example"}}),
+            "missing field `backend_token_env`",
+        ),
+        (
+            serde_json::json!({"decide_batch": {"backend_url": "https://decider.example",
+                "backend_token_env": TOKEN, "backend_token": "inline"}}),
+            "unknown field `backend_token`",
+        ),
+    ] {
+        let error = listed_error_of(serde_json::json!([decider("decider", extra.clone())]));
+        assert!(error.contains(expected), "{extra}: {error}");
+    }
+    // The body names no model, so the route cannot serve two.
+    let error = listed_error_of(serde_json::json!([
+        decider("first", serde_json::json!({})),
+        decider("second", serde_json::json!({}))
+    ]));
+    assert!(
+        error.contains("`decide_batch` is on both \"first\" and \"second\""),
+        "{error}"
+    );
+    // Keys are checked and usage is billed, or there is no route.
+    let list = |served: serde_json::Value| {
+        let mut list = one(served);
+        list["listed_models"] = serde_json::json!([decider("decider", serde_json::json!({}))]);
+        list.to_string()
+    };
+    for (process, expected) in [
+        (
+            ProcessSettings {
+                bills_usage: false,
+                ..process()
+            },
+            "`decide_batch` requires billing",
+        ),
+        (
+            ProcessSettings {
+                checks_keys: false,
+                ..process()
+            },
+            "`decide_batch` requires CLOUD_API_URL",
+        ),
+    ] {
+        let error = parse(&list(serde_json::json!({})), &defaults(), &process, &lookup)
+            .expect_err("the list must be refused")
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+    // Its token is its own: not the process-level one, and not a served
+    // model's, whatever variable each came from.
+    let shared = ModelDefaults {
+        backend_token: Some("beta-secret".to_string()),
+        ..defaults()
+    };
+    let own = serde_json::json!({"backend_token_env": "VLLM_BACKEND_TOKEN_ALPHA"});
+    let same = serde_json::json!({"backend_token_env": "VLLM_BACKEND_TOKEN_BETA"});
+    for (served, defaults) in [(&own, &shared), (&same, &defaults())] {
+        let error = parse(&list(served.clone()), defaults, &process(), &lookup)
+            .expect_err("the list must be refused")
+            .to_string();
+        assert!(
+            error.contains("listed model \"decider\"")
+                && error.contains("needs a backend token of its own")
+                && !error.contains("secret"),
+            "{error}"
+        );
+    }
+    // Nor one of the process's own tokens, however the variable was written.
+    for token in ["beta-secret", " beta-secret\n"] {
+        let process = ProcessSettings {
+            own_tokens: vec!["another".to_string(), token.to_string()],
+            ..process()
+        };
+        let error = parse(&list(own.clone()), &defaults(), &process, &lookup)
+            .expect_err("the list must be refused")
+            .to_string();
+        assert!(
+            error.contains("needs a backend token of its own") && !error.contains("secret"),
+            "{error}"
+        );
+    }
+    parse(&list(own), &defaults(), &process(), &lookup).unwrap();
+}
+
+#[test]
+fn a_decision_backends_url_and_bearer_are_never_shown() {
+    for url in [
+        "https://decider.example?key=pasted",
+        "https://decider.example#pasted",
+        "http://decider.example/pasted",
+        "htps://user:pasted@decider.example",
+        "https://user:pasted@decider.example",
+    ] {
+        let backend =
+            serde_json::json!({"backend_url": url, "backend_token_env": "VLLM_BACKEND_TOKEN_BETA"});
+        let decider = decider("decider", serde_json::json!({"decide_batch": backend}));
+        let error = listed_error_of(serde_json::json!([decider]));
+        assert!(error.contains("decide_batch.backend_url"), "{error}");
+        assert!(!error.contains("pasted"), "{error}");
+    }
+    let bearer = bearer_value("m", "a-token").unwrap();
+    assert!(bearer.is_sensitive());
+    let error = bearer_value("m", "bad\ntoken").expect_err("not a header value");
+    assert!(!error.to_string().contains("bad"), "{error}");
+}
+
+/// The `decide_batch` example of `docs/gateway-mode.md` is one this code
+/// accepts.
+#[test]
+fn the_documented_decide_batch_example_parses() {
+    let doc = include_str!("../docs/gateway-mode.md");
+    let (_, after) = doc
+        .split_once("#### Decision batches")
+        .expect("the section");
+    let (_, after) = after.split_once("```json\n").expect("the example");
+    let (example, _) = after.split_once("```").expect("the example's end");
+    let lookup = |name: &str| (name == "VLLM_BACKEND_TOKEN_DECIDER").then(|| "t".to_string());
+    let parsed = parse(example, &defaults(), &process(), &lookup).unwrap();
+    assert!(parsed.listed[0].decide_batch.is_some());
 }
 
 #[test]

@@ -1,9 +1,170 @@
-# Field encryption
+# End-to-End Encryption (E2EE)
 
-E2EE encrypts supported request fields to the attested model key and response
-fields to the client's reply key. Version 3 authenticates the reply key and each
-request field label before inference and applies the full protected field set
-to each request and response.
+E2EE encrypts inference requests to the attested model key. In v1-v3, responses
+are encrypted to the client's reply public key; in v4, responses are encrypted
+with a per-execution symmetric key derived via HKDF-SHA256 from the retained
+request ECDH shared secret and a fresh `response_salt`, with the canonical reply
+public key authenticated as context. Version 4 wraps the full request JSON
+inside a single Padme-padded authenticated envelope, binds every response chunk
+to the request nonce and sequence index, and emits an authenticated terminal SSE
+frame to prevent truncation. Version 3 remains supported for field-level
+encryption.
+
+## Version 4
+
+### Request envelope and headers
+
+Send `X-Signing-Algo` (`ecdsa` or `ed25519`), `X-Client-Pub-Key`, and
+`X-Encryption-Version: 4` (with `X-Model-Pub-Key` required on gateway routes and
+optional on direct proxy calls). Sending `X-Encryption-Version: 4` without
+`X-Signing-Algo` and `X-Client-Pub-Key` is rejected with `400 Bad Request`.
+
+The outer JSON body is restricted to a strict allowlist; unknown or extra
+top-level keys are rejected with `400 Bad Request`:
+
+| Endpoints | Allowed outer keys |
+| --- | --- |
+| `/v1/chat/completions`, `/v1/completions` (direct proxy only) | `model` (required string), `encrypted_request` (required hex string), `stream` (optional boolean, default `false`) |
+| `/v1/embeddings`, `/v1/rerank`, `/v1/score`, `/v1/images/generations` | `model` (required string), `encrypted_request` (required hex string) |
+
+Multipart uploads (`/v1/images/edits`, `/v1/audio/transcriptions`) are rejected
+with `400 Bad Request` under `X-Encryption-Version: 4`.
+
+### Request framing, padding, and AAD
+
+The plaintext inside `encrypted_request` is a binary frame padded with zero
+bytes to an exact canonical Padme length bucket (minimum 256-byte blocks up to
+4 KiB, Padme buckets rounded up to 256-byte multiples above 4 KiB):
+
+```text
+frame = 0x04
+        || client_unix_secs_u64_be
+        || request_nonce_16
+        || inner_len_u32_be
+        || inner_json_utf8
+        || 0x00 * pad_len
+```
+
+- `client_unix_secs_u64_be` must be within `+/- 300` seconds of proxy time.
+- `(SHA-256(canonical_reply_public_key), request_nonce_16)` is tracked per proxy
+  process in a bounded in-memory replay cache (TTL 660 s, atomic fail-closed at
+  capacity without evicting live nonces). Duplicate nonces return `400 Bad Request`
+  with `error.code = "e2ee_replay"`. Reservations are released on guaranteed
+  pre-execution failures (admission, placement, connect refusal, or upstream
+  4xx/429/503 before any generation starts, including first-event streaming
+  rejections) so retries succeed. Once dispatch/generation succeeds or fails
+  ambiguously, the nonce stays committed. Replay deduplication is per proxy
+  process and does not span replicas sharing a KMS key.
+- On every supported endpoint, the decrypted inner JSON's `model` must match the
+  outer envelope `model`. On endpoints that accept `stream`, the decrypted inner
+  JSON's `stream` (default `false`) must also match the outer envelope `stream`
+  (outer `stream` must be omitted or a JSON boolean).
+- Non-zero padding bytes, non-canonical Padme lengths, non-contributory X25519
+  peer keys, inner `auto_redact: true`, or unsupported options (`return_token_ids`,
+  `return_prompt_text`, or any non-null `prompt_logprobs`) are rejected with
+  `400 Bad Request` using a generic sanitized error message.
+
+Request AEAD uses the same cipher suites and HKDF info labels as Version 3
+(`0x01` ECDSA / AES-256-GCM, `0x02` Ed25519 / XChaCha20-Poly1305) with:
+
+```text
+Request AAD = UTF8("nearai-e2ee-request-v4")
+              || suite_id_u8
+              || canonical_reply_public_key
+              || 0x00 || UTF8(endpoint_path)
+              || 0x00 || UTF8(outer_model)
+              || 0x00 || outer_stream_u8
+```
+
+### Response key derivation, framing, padding, and AAD
+
+For each v4 response execution, the model TEE generates a fresh 16-byte
+`response_salt` and derives one 32-byte symmetric key from the request's
+32-byte ECDH shared secret:
+
+```text
+resp_key_info = UTF8("nearai-e2ee-response-key-v4")
+                || suite_id_u8
+                || canonical_reply_public_key
+                || 0x00 || request_nonce_16
+
+resp_key = HKDF-SHA256(
+    ikm  = request_shared_secret,
+    salt = response_salt_16,
+    info = resp_key_info,
+    len  = 32
+)
+```
+
+Every v4 response ciphertext wire blob has layout:
+
+```text
+[response_salt (16 bytes)][nonce (12 bytes ECDSA / 24 bytes Ed25519)][ciphertext + tag]
+```
+
+Every plaintext response payload is framed and padded with zero bytes to an
+exact canonical Padme bucket with a 64-byte minimum block:
+
+```text
+frame = inner_len_u32_be || json_utf8 || 0x00 * pad_len
+```
+
+Response AEAD binds each ciphertext to the originating `request_nonce_16`,
+per-run `response_salt_16` (clients must pin the salt from `chunk_seq = 0` and
+reject any change mid-stream), canonical `endpoint_path`, `outer_stream_u8`,
+typed `frame_kind_u8` (`0x01` response, `0x02` stream event, `0x03` stream end,
+`0x04` stream abort), monotonic `chunk_seq_u64_be` starting at `0`, and
+`is_final_u8` (`0x00` intermediate, `0x01` terminal):
+
+```text
+Response AAD = UTF8("nearai-e2ee-response-v4")
+               || suite_id_u8
+               || canonical_reply_public_key
+               || 0x00 || request_nonce_16
+               || 0x00 || response_salt_16
+               || 0x00 || UTF8(endpoint_path)
+               || 0x00 || outer_stream_u8
+               || 0x00 || frame_kind_u8
+               || 0x00 || chunk_seq_u64_be
+               || is_final_u8
+```
+
+- **Non-streaming JSON (all supported endpoints):** Outer plaintext fields are
+  strictly typed routing and billing metadata (`id`, `object`, `created`,
+  `model`, `service_tier`, and strictly filtered numeric `usage`). The entire
+  authentic upstream response object is encrypted into `encrypted_response` with
+  `frame_kind = 0x01, chunk_seq = 0, is_final = 1`. Clients must ignore outer
+  fields and construct output exclusively from `encrypted_response`.
+  - For `/v1/rerank`, results are sorted descending by `relevance_score` and
+    `top_n` / `return_documents: false` are applied inside the TEE before
+    sealing.
+  - For `/v1/images/generations`, the proxy enforces `response_format = "b64_json"`
+    inside the TEE and derives outer `usage.images` from actual `data.len()`.
+- **Streaming SSE (`/v1/chat/completions`, direct `/v1/completions`):**
+  - Each intermediate event encrypts the complete SSE chunk JSON object into
+    `encrypted_event` (`frame_kind = 0x02, chunk_seq = N, is_final = 0`) with
+    strictly typed outer metadata (`id`, `object`, `created`, `model`,
+    `service_tier`, numeric `usage`).
+  - On clean completion, immediately before `data: [DONE]`, the proxy emits a
+    terminal event carrying `encrypted_end` (`frame_kind = 0x03, chunk_seq = N,
+    is_final = 1`) encrypting `{"chunk_count": N}`. Clients must verify this
+    frame and its `chunk_count` before accepting the stream as complete.
+  - On a mid-stream upstream or proxy failure, the proxy emits an authenticated
+    `encrypted_abort` event (`frame_kind = 0x04, chunk_seq = N, is_final = 1`)
+    encrypting `{"chunk_count": N, "error": {"message", "type", "code"}}` and
+    does not sign the aborted stream. Clients must never accept unauthenticated
+    plaintext choices or `event: error` frames as valid stream output or
+    termination.
+- **Server-side tools:** `web_context_search` is permitted under v4 (for `n = 1`
+  streaming requests) because the entire `tools` array is authenticated inside
+  `encrypted_request`. Derived search queries are sent to the configured search
+  provider. `web_context_search` remains disabled for legacy field-level E2EE
+  (v1-v3).
+
+The [v4 protocol test vectors](../tests/fixtures/e2ee-v4.json) contain public
+deterministic test keys, Padme bucket checks, non-contributory X25519 checks,
+and independently generated AES-GCM and libsodium XChaCha20-Poly1305
+request/response/SSE/abort ciphertexts shared with all four SDKs.
 
 ## Version 3
 
@@ -117,9 +278,9 @@ extended fields keep their existing behavior.
 V3 requires support in the model proxy and any gateway on the request path.
 Clients must not downgrade to an older protocol version on failure.
 
-A replay with the original reply key can still be processed; its response is
-encrypted to that key. Replay prevention and authentication of other request
-metadata are separate protocol properties.
+For v1-v3, a replay with the original reply key can still be processed; its
+response is encrypted to that key. Replay prevention and authentication of
+other request metadata are provided by Version 4.
 
 The [protocol test vectors](../tests/fixtures/e2ee-v3.json) contain public test keys
 and independent AES-GCM/libsodium ciphertexts. Their format is shared with the

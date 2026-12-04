@@ -109,7 +109,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
-        ephemeral_model_keys: false,
+        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,

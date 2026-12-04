@@ -9,8 +9,10 @@ pub struct SignedChat {
     pub signature_ecdsa: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_address_ecdsa: Option<String>,
-    pub signature_ed25519: String,
-    pub signing_address_ed25519: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_ed25519: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_address_ed25519: Option<String>,
 }
 
 /// Explicit model key mode. The absence of a mode selects the existing KMS contract.

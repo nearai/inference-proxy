@@ -703,11 +703,13 @@ fn build_ephemeral_report_data(
     nonce: &[u8; 32],
     cert_fingerprint: Option<&[u8]>,
 ) -> Result<Vec<u8>, AttestationError> {
-    let signer: &[u8; 32] = signer
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("ephemeral attestation requires an Ed25519 signer"))?;
+    let domain: &[u8] = match signer.len() {
+        32 => b"nearai-ephemeral-model-key-v1\0",
+        64 => b"nearai-ephemeral-ecdsa-model-key-v1\0",
+        _ => return Err(anyhow::anyhow!("invalid ephemeral public key length").into()),
+    };
     let mut hasher = Sha256::new();
-    hasher.update(b"nearai-ephemeral-model-key-v1\0");
+    hasher.update(domain);
     hasher.update(signer);
     hasher.update(
         u32::try_from(model.len())
@@ -1340,7 +1342,7 @@ async fn generate_attestation_inner(
         })?;
     let report_data = match params.key_mode {
         Some(crate::types::ModelKeyMode::Ephemeral) => build_ephemeral_report_data(
-            params.signing_address_bytes,
+            &hex::decode(params.signing_public_key).map_err(anyhow::Error::from)?,
             params.model_name,
             &nonce_bytes,
             fp_bytes.as_deref(),
@@ -1523,6 +1525,34 @@ mod tests {
             "test-model",
             &nonce,
             Some(&fingerprint[..31])
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ephemeral_ecdsa_report_binds_the_raw_secp256k1_public_key() {
+        let key = crate::signing::EcdsaContext::from_key_bytes(
+            &hex::decode(format!("{}01", "00".repeat(31)))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+        .unwrap();
+        let public_key = hex::decode(&key.signing_public_key).unwrap();
+        let nonce = [0xbb; 32];
+
+        let report = build_ephemeral_report_data(&public_key, "test-model", &nonce, None).unwrap();
+
+        assert_eq!(&report[32..], &nonce);
+        assert_eq!(
+            hex::encode(&report[..32]),
+            "7554c2bc6793deae333ce9204db07bc04eabf290a81923238518ea4195ed2a68",
+        );
+        assert!(build_ephemeral_report_data(
+            &key.signing_address_bytes,
+            "test-model",
+            &nonce,
+            None
         )
         .is_err());
     }

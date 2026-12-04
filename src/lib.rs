@@ -55,7 +55,7 @@ pub use request_tracing::{request_id_middleware, RequestStart, TracingIds};
 pub struct AppState {
     pub config: Arc<config::Config>,
     pub signing: Arc<signing::SigningPair>,
-    pub ephemeral_signer: Option<Arc<signing::Ed25519Context>>,
+    pub ephemeral_signer: Option<signing::EphemeralSigner>,
     pub cache: Arc<cache::ChatCache>,
     pub attestation_cache: Arc<attestation::AttestationCache>,
     pub http_client: reqwest::Client,

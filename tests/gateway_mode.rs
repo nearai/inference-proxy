@@ -167,7 +167,7 @@ fn build_gateway_with_state(mock_url: &str, options: GatewayOptions) -> (axum::R
             .backend_health_path
             .unwrap_or_else(|| "/health".to_string()),
         non_tee_deployment: options.non_tee_deployment,
-        ephemeral_model_keys: false,
+        ephemeral_model_keys: None,
         map_queue_full_to_429: options.map_queue_full_to_429,
         priority_lower_first: false,
         priority_size_tiers: None,

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use axum::extract::Request;
 use axum::http::HeaderMap;
 use axum::middleware::Next;
@@ -8,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::encryption::{EncryptionAlgo, EncryptionContext};
 use crate::error::AppError;
-use crate::signing::Ed25519Context;
+use crate::signing::EphemeralSigner;
 
 const KEY_MODE: &str = "x-key-mode";
 const MODEL_PUBLIC_KEY: &str = "x-model-pub-key";
@@ -38,33 +36,38 @@ fn single_header<'a>(
 pub(crate) fn select_signer(
     headers: &HeaderMap,
     encryption: Option<&EncryptionContext>,
-    available_signer: Option<&Arc<Ed25519Context>>,
-) -> Result<Option<Arc<Ed25519Context>>, AppError> {
+    available_signer: Option<&EphemeralSigner>,
+) -> Result<Option<EphemeralSigner>, AppError> {
     match single_header(headers, KEY_MODE)? {
         None => return Ok(None),
         Some("ephemeral") => {}
         Some(_) => return Err(AppError::BadRequest("Invalid X-Key-Mode".into())),
     }
 
-    if !encryption.is_some_and(|ctx| ctx.version == 4 && ctx.algo == EncryptionAlgo::Ed25519) {
-        return Err(AppError::BadRequest(
-            "Ephemeral model keys require E2EE v4 with Ed25519".into(),
-        ));
-    }
+    let ctx = encryption
+        .filter(|ctx| ctx.version == 4)
+        .ok_or_else(|| AppError::BadRequest("Ephemeral model keys require E2EE v4".into()))?;
 
     let pin = single_header(headers, MODEL_PUBLIC_KEY)?
         .ok_or_else(|| AppError::BadRequest("Ephemeral mode requires X-Model-Pub-Key".into()))?;
-    let mut pinned_key = [0u8; 32];
-    hex::decode_to_slice(pin, &mut pinned_key)
-        .map_err(|_| AppError::BadRequest("Invalid Ed25519 model public key".into()))?;
+    let expected_len = match ctx.algo {
+        EncryptionAlgo::Ed25519 => 64,
+        EncryptionAlgo::Ecdsa => 128,
+    };
+    let pin_bytes = (pin.len() == expected_len)
+        .then(|| hex::decode(pin).ok())
+        .flatten()
+        .ok_or_else(|| AppError::BadRequest("Invalid ephemeral model public key".into()))?;
 
     let signer = available_signer
-        .filter(|signer| pinned_key.as_slice() == signer.signing_address_bytes)
+        .filter(|signer| {
+            signer.algorithm() == ctx.algo && pin.eq_ignore_ascii_case(signer.identity().2)
+        })
         .ok_or_else(|| AppError::StaleModelKey {
-            fingerprint: hex::encode(Sha256::digest(pinned_key)),
+            fingerprint: hex::encode(Sha256::digest(pin_bytes)),
         })?;
 
-    Ok(Some(Arc::clone(signer)))
+    Ok(Some(signer.clone()))
 }
 
 pub(crate) fn supported_path(path: &str) -> bool {

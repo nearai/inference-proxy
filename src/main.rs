@@ -354,7 +354,7 @@ async fn main() -> anyhow::Result<()> {
     let model_name = config.model_name.clone();
     let ephemeral_signer = config
         .ephemeral_model_keys
-        .then(|| Arc::new(signing::Ed25519Context::generate()));
+        .map(signing::EphemeralSigner::generate);
 
     let state = AppState {
         ephemeral_signer,

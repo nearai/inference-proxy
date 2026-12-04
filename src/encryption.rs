@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::error::AppError;
-use crate::signing::{Ed25519Context, ReceiptSigner, SigningPair};
+use crate::signing::{EphemeralSigner, ReceiptSigner, SigningPair};
 
 #[path = "encryption_v4.rs"]
 pub mod v4;
@@ -59,7 +59,7 @@ pub(crate) fn receipt_signer(
         .and_then(|enc| enc.v4.as_ref())
         .and_then(|session| session.ephemeral_signer.as_ref())
     {
-        Some(signer) => ReceiptSigner::Ephemeral(Arc::clone(signer)),
+        Some(signer) => ReceiptSigner::Ephemeral(signer.clone()),
         None => ReceiptSigner::Model(Arc::clone(default)),
     }
 }
@@ -1665,13 +1665,13 @@ pub(crate) fn decrypt_request_with_signer(
     endpoint: Endpoint,
     ctx: EncryptionContext,
     signing: &SigningPair,
-    ephemeral: Option<(Arc<Ed25519Context>, &str)>,
+    ephemeral: Option<(EphemeralSigner, &str)>,
     replay_cache: &E2eeReplayCache,
 ) -> Result<ActiveEncryption, AppError> {
     let ephemeral_signer = if let Some((signer, attested_model)) = ephemeral {
-        if ctx.version != 4 || ctx.algo != EncryptionAlgo::Ed25519 {
+        if ctx.version != 4 || ctx.algo != signer.algorithm() {
             return Err(AppError::BadRequest(
-                "Ephemeral model keys require E2EE v4 with Ed25519".into(),
+                "Ephemeral model keys require a matching E2EE v4 signing algorithm".into(),
             ));
         }
         if value.get("model").and_then(serde_json::Value::as_str) != Some(attested_model) {

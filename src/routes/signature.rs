@@ -47,7 +47,12 @@ pub async fn signature(
             .ok_or_else(|| {
                 AppError::NotFound("Requested signature algorithm is unavailable".into())
             })?,
-        "ed25519" => (signed.signature_ed25519, signed.signing_address_ed25519),
+        "ed25519" => signed
+            .signature_ed25519
+            .zip(signed.signing_address_ed25519)
+            .ok_or_else(|| {
+                AppError::NotFound("Requested signature algorithm is unavailable".into())
+            })?,
         _ => {
             return Err(AppError::BadRequest(
                 "Invalid signing algorithm. Must be 'ed25519' or 'ecdsa'".to_string(),

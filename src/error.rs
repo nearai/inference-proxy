@@ -26,6 +26,12 @@ pub enum AppError {
     #[error("Duplicate encrypted request nonce")]
     E2eeReplay,
 
+    #[error("Requested ephemeral model key is stale")]
+    StaleModelKey { fingerprint: String },
+
+    #[error("Ephemeral model keys are unavailable on this instance")]
+    EphemeralModelKeyUnavailable,
+
     /// A request field outside the bounds the proxy forwards
     /// (`request_guard.rs`): OpenAI's 400 shape with `param` set. The message
     /// never echoes the caller's value.
@@ -182,9 +188,12 @@ impl AppError {
                     || *status == StatusCode::SERVICE_UNAVAILABLE
                     || status.is_client_error()
             }
-            Self::BillingUnavailable | Self::E2eeReplay | Self::NotFound(_) | Self::Internal(_) => {
-                false
-            }
+            Self::BillingUnavailable
+            | Self::E2eeReplay
+            | Self::StaleModelKey { .. }
+            | Self::EphemeralModelKeyUnavailable
+            | Self::NotFound(_)
+            | Self::Internal(_) => false,
         }
     }
 }
@@ -307,6 +316,25 @@ impl IntoResponse for AppError {
                 });
                 return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
             }
+            AppError::StaleModelKey { fingerprint } => {
+                metrics::counter!("http_errors_total", "error_type" => "stale_model_key")
+                    .increment(1);
+                let body = serde_json::json!({
+                    "error": {
+                        "message": "Re-attest the model before retrying",
+                        "type": "invalid_request_error",
+                        "param": "X-Model-Pub-Key",
+                        "code": "stale_model_key",
+                        "key_fingerprint": fingerprint,
+                    }
+                });
+                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+            }
+            AppError::EphemeralModelKeyUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                self.to_string(),
+                "ephemeral_model_key_unavailable",
+            ),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone(), "bad_request"),
             AppError::Unauthorized => (
                 StatusCode::UNAUTHORIZED,

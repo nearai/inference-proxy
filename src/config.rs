@@ -875,6 +875,8 @@ pub struct Config {
     /// `/internal/gpu_evidence` answer 404 so nothing unverifiable is
     /// advertised. Inference routes are unaffected.
     pub non_tee_deployment: bool,
+    /// Enable opt-in E2EE v4 keys that live only in this model proxy process.
+    pub ephemeral_model_keys: Option<crate::encryption::EncryptionAlgo>,
     /// Rewrite the engine's queue-full rejection (HTTP 503 / SSE error event
     /// `"The request queue is full."`) to 429 (`VLLM_PROXY_MAP_QUEUE_FULL_TO_429`).
     /// Aggregators treat 429 as back-pressure and 5xx as an outage; off by
@@ -1640,6 +1642,21 @@ impl Config {
             backend_priority,
             backend_health_path,
             non_tee_deployment: env_bool("NON_TEE_DEPLOYMENT"),
+            ephemeral_model_keys: if env_bool("VLLM_PROXY_EPHEMERAL_MODEL_KEYS") {
+                Some(
+                    match env::var("VLLM_PROXY_EPHEMERAL_SIGNING_ALGO").as_deref() {
+                        Ok("ed25519") | Err(env::VarError::NotPresent) => {
+                            crate::encryption::EncryptionAlgo::Ed25519
+                        }
+                        Ok("ecdsa") => crate::encryption::EncryptionAlgo::Ecdsa,
+                        _ => anyhow::bail!(
+                            "VLLM_PROXY_EPHEMERAL_SIGNING_ALGO must be ed25519 or ecdsa"
+                        ),
+                    },
+                )
+            } else {
+                None
+            },
             map_queue_full_to_429: env_bool("VLLM_PROXY_MAP_QUEUE_FULL_TO_429"),
             priority_lower_first: env_bool("VLLM_PROXY_PRIORITY_LOWER_FIRST"),
             priority_size_tiers: priority_size_tiers_from_env()?,
@@ -1840,6 +1857,12 @@ impl Config {
                 listed,
             });
         }
+        if config.ephemeral_model_keys.is_some()
+            && (config.non_tee_deployment || config.dev_mode || config.model_list.is_some())
+        {
+            anyhow::bail!("Ephemeral model keys require a single-model TEE deployment");
+        }
+
         Ok(config)
     }
 

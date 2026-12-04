@@ -18,7 +18,7 @@ use vllm_proxy_rs::encryption::v4::{
     decrypt_response_payload_for_client, encrypt_request_envelope_for_client, FrameKind,
 };
 use vllm_proxy_rs::encryption::{EncryptionAlgo, Endpoint};
-use vllm_proxy_rs::signing::{EcdsaContext, Ed25519Context, SigningPair};
+use vllm_proxy_rs::signing::{EcdsaContext, Ed25519Context, EphemeralSigner, SigningPair};
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -74,6 +74,73 @@ fn server_canonical_pub(server: &SigningPair, algo: EncryptionAlgo) -> Vec<u8> {
     }
 }
 
+fn with_key_mode(
+    request: axum::http::request::Builder,
+    signer: Option<&Ed25519Context>,
+) -> axum::http::request::Builder {
+    match signer {
+        Some(signer) => request
+            .header("x-key-mode", "ephemeral")
+            .header("x-model-pub-key", &signer.signing_public_key),
+        None => request,
+    }
+}
+
+async fn signature_response(app: &Router, id: &str, algo: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/signature/{id}?signing_algo={algo}"))
+                .header("authorization", "Bearer test-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn assert_ed25519_receipt(app: &Router, id: &str, public_key: &[u8], wanted_text: &str) {
+    let response = signature_response(app, id, "ed25519").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+
+    assert_eq!(receipt["text"], wanted_text);
+    assert_eq!(receipt["signing_address"], hex::encode(public_key));
+    let verifying_key =
+        ed25519_dalek::VerifyingKey::from_bytes(public_key.try_into().unwrap()).unwrap();
+    let signature_bytes = hex::decode(receipt["signature"].as_str().unwrap()).unwrap();
+    let signature = ed25519_dalek::Signature::from_slice(&signature_bytes).unwrap();
+    verifying_key
+        .verify_strict(wanted_text.as_bytes(), &signature)
+        .unwrap();
+}
+
+async fn assert_ecdsa_receipt(app: &Router, id: &str, key: &EcdsaContext, wanted_text: &str) {
+    let response = signature_response(app, id, "ecdsa").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(receipt["text"], wanted_text);
+    assert_eq!(receipt["signing_address"], key.signing_address);
+    assert_eq!(receipt["signature"], key.sign(wanted_text).unwrap());
+}
+
+fn canonical_ephemeral_key(signer: &EphemeralSigner) -> Vec<u8> {
+    match signer {
+        EphemeralSigner::Ed25519(key) => key.signing_address_bytes.clone(),
+        EphemeralSigner::Ecdsa(key) => {
+            let mut encoded = vec![4];
+            encoded.extend(hex::decode(&key.signing_public_key).unwrap());
+            encoded
+        }
+    }
+}
+
 fn algo_header(algo: EncryptionAlgo) -> &'static str {
     match algo {
         EncryptionAlgo::Ed25519 => "ed25519",
@@ -118,7 +185,7 @@ fn parse_sse_events(body: &[u8]) -> (Vec<Value>, bool) {
 }
 
 #[tokio::test]
-async fn chat_non_streaming_v4_round_trip_and_signature_for_both_suites() {
+async fn chat_non_streaming_v4_round_trip_and_receipts_for_kms_and_ephemeral_keys() {
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let captured_ref = captured.clone();
 
@@ -170,15 +237,27 @@ async fn chat_non_streaming_v4_round_trip_and_signature_for_both_suites() {
     );
     let mock_url = spawn_mock_server(mock_router).await;
     let server_signing = common::test_signing_pair();
-    let app = common::build_test_app(&mock_url, common::TestAppOptions::default());
-
-    for (idx, algo) in [EncryptionAlgo::Ed25519, EncryptionAlgo::Ecdsa]
-        .into_iter()
-        .enumerate()
-    {
+    let cases = [
+        (EncryptionAlgo::Ed25519, false),
+        (EncryptionAlgo::Ecdsa, false),
+        (EncryptionAlgo::Ed25519, true),
+        (EncryptionAlgo::Ecdsa, true),
+    ];
+    for (idx, (algo, ephemeral)) in cases.into_iter().enumerate() {
+        let signer = ephemeral.then(|| EphemeralSigner::generate(algo));
+        let app = common::build_test_app(
+            &mock_url,
+            common::TestAppOptions {
+                ephemeral_signer: signer.clone(),
+                ..Default::default()
+            },
+        );
         let client = TestClientKeys::new(10 + idx as u8);
         let client_pub = client.canonical_pub(algo);
-        let server_pub = server_canonical_pub(&server_signing, algo);
+        let server_pub = signer.as_ref().map_or_else(
+            || server_canonical_pub(&server_signing, algo),
+            canonical_ephemeral_key,
+        );
         let nonce = [0xA0 + idx as u8; 16];
         let inner = json!({
             "model": "test-model",
@@ -208,10 +287,16 @@ async fn chat_non_streaming_v4_round_trip_and_signature_for_both_suites() {
         .unwrap();
         let req_hash = sha256_hex(&outer_body);
 
+        let mut request = Request::builder();
+        if let Some(signer) = &signer {
+            request = request
+                .header("x-key-mode", "ephemeral")
+                .header("x-model-pub-key", signer.identity().2);
+        }
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
+                request
                     .method("POST")
                     .uri("/v1/chat/completions")
                     .header("authorization", "Bearer test-token")
@@ -272,35 +357,52 @@ async fn chat_non_streaming_v4_round_trip_and_signature_for_both_suites() {
         assert_ne!(effective_salt, "gateway-org-salt");
         assert_ne!(effective_salt, "client-partition-a");
 
-        // Verify /v1/signature/{id} binds exact wire bytes.
-        let sig_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/v1/signature/chatcmpl-v4-json-1?signing_algo=ed25519")
-                    .header("authorization", "Bearer test-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(sig_resp.status(), StatusCode::OK);
-        let sig_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(sig_resp.into_body(), 1024 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            sig_json["text"],
-            format!("test-model:{req_hash}:{resp_hash}")
-        );
+        let wanted_receipt = format!("test-model:{req_hash}:{resp_hash}");
+        let id = "chatcmpl-v4-json-1";
+        match &signer {
+            Some(EphemeralSigner::Ed25519(key)) => {
+                assert_ed25519_receipt(&app, id, &key.signing_address_bytes, &wanted_receipt).await;
+                assert_eq!(
+                    signature_response(&app, id, "ecdsa").await.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+            Some(EphemeralSigner::Ecdsa(key)) => {
+                assert_ecdsa_receipt(&app, id, key, &wanted_receipt).await;
+                assert_eq!(
+                    signature_response(&app, id, "ed25519").await.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+            None => {
+                assert_ed25519_receipt(
+                    &app,
+                    id,
+                    &server_signing.ed25519.signing_address_bytes,
+                    &wanted_receipt,
+                )
+                .await;
+                assert_eq!(
+                    signature_response(&app, id, "ecdsa").await.status(),
+                    StatusCode::OK
+                );
+            }
+        }
     }
 }
 
 #[tokio::test]
 async fn chat_streaming_v4_events_end_abort_and_non_sse_rejection() {
+    assert_chat_streaming_v4(None).await;
+}
+
+#[tokio::test]
+async fn chat_streaming_with_ephemeral_key_signs_only_a_completed_stream() {
+    assert_chat_streaming_v4(Some(EncryptionAlgo::Ed25519)).await;
+    assert_chat_streaming_v4(Some(EncryptionAlgo::Ecdsa)).await;
+}
+
+async fn assert_chat_streaming_v4(ephemeral_algo: Option<EncryptionAlgo>) {
     let call_count = Arc::new(AtomicUsize::new(0));
     let call_count_ref = call_count.clone();
 
@@ -349,13 +451,33 @@ async fn chat_streaming_v4_events_end_abort_and_non_sse_rejection() {
         }),
     );
     let mock_url = spawn_mock_server(mock_router).await;
-    let server_signing = common::test_signing_pair();
-    let app = common::build_test_app(&mock_url, common::TestAppOptions::default());
+    let model_signing = common::test_signing_pair();
+    let ephemeral_signer = ephemeral_algo.map(EphemeralSigner::generate);
+    let app = common::build_test_app(
+        &mock_url,
+        common::TestAppOptions {
+            ephemeral_signer: ephemeral_signer.clone(),
+            ..Default::default()
+        },
+    );
 
-    let algo = EncryptionAlgo::Ed25519;
+    let algo = ephemeral_algo.unwrap_or(EncryptionAlgo::Ed25519);
     let client = TestClientKeys::new(20);
     let client_pub = client.canonical_pub(algo);
-    let server_pub = server_canonical_pub(&server_signing, algo);
+    let server_pub = ephemeral_signer.as_ref().map_or_else(
+        || server_canonical_pub(&model_signing, algo),
+        canonical_ephemeral_key,
+    );
+    let request = || {
+        let request = Request::builder();
+        if let Some(signer) = &ephemeral_signer {
+            request
+                .header("x-key-mode", "ephemeral")
+                .header("x-model-pub-key", signer.identity().2)
+        } else {
+            request
+        }
+    };
 
     // 1. Normal SSE stream: 2 encrypted_event frames + 1 encrypted_end committing chunk_count=2
     let nonce0 = [0xB0; 16];
@@ -371,23 +493,23 @@ async fn chat_streaming_v4_events_end_abort_and_non_sse_rejection() {
         nonce0,
     )
     .unwrap();
+    let request0 = serde_json::to_vec(
+        &json!({"model": "test-model", "stream": true, "encrypted_request": enc0}),
+    )
+    .unwrap();
+    let request_hash0 = sha256_hex(&request0);
     let resp0 = app
         .clone()
         .oneshot(
-            Request::builder()
+            request()
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("authorization", "Bearer test-token")
                 .header("content-type", "application/json")
-                .header("x-signing-algo", "ed25519")
+                .header("x-signing-algo", algo_header(algo))
                 .header("x-client-pub-key", hex::encode(&client_pub))
                 .header("x-encryption-version", "4")
-                .body(Body::from(
-                    serde_json::to_vec(
-                        &json!({"model": "test-model", "stream": true, "encrypted_request": enc0}),
-                    )
-                    .unwrap(),
-                ))
+                .body(Body::from(request0))
                 .unwrap(),
         )
         .await
@@ -445,6 +567,28 @@ async fn chat_streaming_v4_events_end_abort_and_non_sse_rejection() {
     assert_eq!(salt0, salt_end);
     assert_eq!(end0, json!({"chunk_count": 2}));
 
+    let response_hash0 = sha256_hex(&body0);
+    let id = "chatcmpl-sse-1";
+    let signed_text = format!("test-model:{request_hash0}:{response_hash0}");
+    match &ephemeral_signer {
+        Some(EphemeralSigner::Ecdsa(key)) => {
+            assert_ecdsa_receipt(&app, id, key, &signed_text).await;
+            assert_eq!(
+                signature_response(&app, id, "ed25519").await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        _ => {
+            assert_ed25519_receipt(&app, id, &server_pub, &signed_text).await;
+            let status = if ephemeral_signer.is_some() {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(signature_response(&app, id, "ecdsa").await.status(), status);
+        }
+    }
+
     // 2. Mid-stream error -> encrypted_abort committing chunk_count=1 and NO cached signature!
     let nonce1 = [0xB1; 16];
     let (enc1, secret1) = encrypt_request_envelope_for_client(
@@ -462,12 +606,12 @@ async fn chat_streaming_v4_events_end_abort_and_non_sse_rejection() {
     let resp1 = app
         .clone()
         .oneshot(
-            Request::builder()
+            request()
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("authorization", "Bearer test-token")
                 .header("content-type", "application/json")
-                .header("x-signing-algo", "ed25519")
+                .header("x-signing-algo", algo_header(algo))
                 .header("x-client-pub-key", hex::encode(&client_pub))
                 .header("x-encryption-version", "4")
                 .body(Body::from(
@@ -525,7 +669,10 @@ async fn chat_streaming_v4_events_end_abort_and_non_sse_rejection() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/v1/signature/chatcmpl-sse-err?signing_algo=ed25519")
+                .uri(format!(
+                    "/v1/signature/chatcmpl-sse-err?signing_algo={}",
+                    algo_header(algo)
+                ))
                 .header("authorization", "Bearer test-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -551,12 +698,12 @@ async fn chat_streaming_v4_events_end_abort_and_non_sse_rejection() {
     let resp2 = app
         .clone()
         .oneshot(
-            Request::builder()
+            request()
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("authorization", "Bearer test-token")
                 .header("content-type", "application/json")
-                .header("x-signing-algo", "ed25519")
+                .header("x-signing-algo", algo_header(algo))
                 .header("x-client-pub-key", hex::encode(&client_pub))
                 .header("x-encryption-version", "4")
                 .body(Body::from(
@@ -734,6 +881,15 @@ async fn v4_retry_after_429_succeeds_while_post_success_replay_returns_e2ee_repl
 
 #[tokio::test]
 async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billing() {
+    assert_v4_passthrough_endpoints(false).await;
+}
+
+#[tokio::test]
+async fn v4_passthrough_endpoints_accept_the_pinned_ephemeral_key() {
+    assert_v4_passthrough_endpoints(true).await;
+}
+
+async fn assert_v4_passthrough_endpoints(use_ephemeral_key: bool) {
     let seen_bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let seen_ref = seen_bodies.clone();
 
@@ -800,12 +956,22 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
 
     let mock_url = spawn_mock_server(mock_router).await;
     let server_signing = common::test_signing_pair();
-    let app = common::build_test_app(&mock_url, common::TestAppOptions::default());
+    let ephemeral_signer = use_ephemeral_key.then(|| Arc::new(Ed25519Context::generate()));
+    let app = common::build_test_app(
+        &mock_url,
+        common::TestAppOptions {
+            ephemeral_signer: ephemeral_signer.clone().map(EphemeralSigner::Ed25519),
+            ..Default::default()
+        },
+    );
 
     let algo = EncryptionAlgo::Ed25519;
     let client = TestClientKeys::new(40);
     let client_pub = client.canonical_pub(algo);
-    let server_pub = server_canonical_pub(&server_signing, algo);
+    let server_pub = &ephemeral_signer
+        .as_deref()
+        .unwrap_or(&server_signing.ed25519)
+        .signing_address_bytes;
 
     // 1. Embeddings: no stream:true injected!
     let n_emb = [0xD1; 16];
@@ -815,16 +981,19 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
         "test-model",
         false,
         algo,
-        &server_pub,
+        server_pub,
         &client_pub,
         now_unix_secs(),
         n_emb,
     )
     .unwrap();
+    let emb_body =
+        serde_json::to_vec(&json!({"model": "test-model", "encrypted_request": enc_emb})).unwrap();
+    let emb_request_hash = sha256_hex(&emb_body);
     let emb_resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            with_key_mode(Request::builder(), ephemeral_signer.as_deref())
                 .method("POST")
                 .uri("/v1/embeddings")
                 .header("authorization", "Bearer test-token")
@@ -832,23 +1001,24 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
                 .header("x-signing-algo", "ed25519")
                 .header("x-client-pub-key", hex::encode(&client_pub))
                 .header("x-encryption-version", "4")
-                .body(Body::from(
-                    serde_json::to_vec(
-                        &json!({"model": "test-model", "encrypted_request": enc_emb}),
-                    )
-                    .unwrap(),
-                ))
+                .body(Body::from(emb_body))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(emb_resp.status(), StatusCode::OK);
-    let emb_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(emb_resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
+    let emb_response_bytes = axum::body::to_bytes(emb_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let emb_response_hash = sha256_hex(&emb_response_bytes);
+    let emb_json: Value = serde_json::from_slice(&emb_response_bytes).unwrap();
+    assert_ed25519_receipt(
+        &app,
+        emb_json["id"].as_str().unwrap(),
+        server_pub,
+        &format!("test-model:{emb_request_hash}:{emb_response_hash}"),
     )
-    .unwrap();
+    .await;
     assert!(emb_json.get("data").is_none());
     let (dec_emb, _) = decrypt_response_payload_for_client(
         emb_json["encrypted_response"].as_str().unwrap(),
@@ -873,7 +1043,7 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
         "test-model",
         false,
         algo,
-        &server_pub,
+        server_pub,
         &client_pub,
         now_unix_secs(),
         n_rr,
@@ -882,7 +1052,7 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
     let rr_resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            with_key_mode(Request::builder(), ephemeral_signer.as_deref())
                 .method("POST")
                 .uri("/v1/rerank")
                 .header("authorization", "Bearer test-token")
@@ -934,7 +1104,7 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
         "test-model",
         false,
         algo,
-        &server_pub,
+        server_pub,
         &client_pub,
         now_unix_secs(),
         n_img,
@@ -943,7 +1113,7 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
     let img_resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            with_key_mode(Request::builder(), ephemeral_signer.as_deref())
                 .method("POST")
                 .uri("/v1/images/generations")
                 .header("authorization", "Bearer test-token")
@@ -1002,7 +1172,7 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
         "test-model",
         false,
         algo,
-        &server_pub,
+        server_pub,
         &client_pub,
         now_unix_secs(),
         n_bad,
@@ -1011,7 +1181,7 @@ async fn v4_passthrough_endpoints_native_json_rerank_policy_and_image_b64_billin
     let bad_resp = app
         .clone()
         .oneshot(
-            Request::builder()
+            with_key_mode(Request::builder(), ephemeral_signer.as_deref())
                 .method("POST")
                 .uri("/v1/images/generations")
                 .header("authorization", "Bearer test-token")
@@ -2413,4 +2583,335 @@ async fn v4_web_context_search_first_event_503_releases_replay_nonce_for_retry()
     )
     .unwrap();
     assert_eq!(dec0["choices"][0]["delta"]["content"], "search ok");
+}
+
+#[tokio::test]
+async fn ephemeral_key_mode_rejects_invalid_or_retired_keys_before_inference() {
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&upstream_calls);
+    let mock_url = spawn_mock_server(Router::new().fallback(move || async move {
+        calls.fetch_add(1, Ordering::SeqCst);
+        StatusCode::INTERNAL_SERVER_ERROR
+    }))
+    .await;
+
+    let retired = Ed25519Context::generate();
+    let active = Arc::new(Ed25519Context::generate());
+    assert_ne!(retired.signing_public_key, active.signing_public_key);
+
+    let app = common::build_test_app(
+        &mock_url,
+        common::TestAppOptions {
+            ephemeral_signer: Some(EphemeralSigner::Ed25519(Arc::clone(&active))),
+            ..Default::default()
+        },
+    );
+    let disabled = common::build_test_app(&mock_url, common::TestAppOptions::default());
+
+    let algo = EncryptionAlgo::Ed25519;
+    let client_pub = TestClientKeys::new(91).canonical_pub(algo);
+    let (ciphertext, _) = encrypt_request_envelope_for_client(
+        &json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}]}),
+        Endpoint::ChatCompletions,
+        "test-model",
+        false,
+        algo,
+        &retired.signing_address_bytes,
+        &client_pub,
+        now_unix_secs(),
+        [0x19; 16],
+    )
+    .unwrap();
+    let envelope = json!({"model": "test-model", "stream": false, "encrypted_request": ciphertext});
+    let request = |path, version| {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", "Bearer test-token")
+            .header("content-type", "application/json")
+            .header("x-signing-algo", "ed25519")
+            .header("x-client-pub-key", hex::encode(&client_pub))
+            .header("x-encryption-version", version)
+    };
+    let chat = "/v1/chat/completions";
+    let rejected_request = with_key_mode(request(chat, "4"), Some(&retired))
+        .body(Body::from(envelope.to_string()))
+        .unwrap();
+    let stale = app.clone().oneshot(rejected_request).await.unwrap();
+
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(stale.into_body(), 8192).await.unwrap();
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["error"]["code"], "stale_model_key");
+    assert_eq!(
+        error["error"]["key_fingerprint"],
+        sha256_hex(&retired.signing_address_bytes),
+    );
+    assert!(error["error"].get("replacement_key").is_none());
+
+    let mut wrong_model = envelope.clone();
+    wrong_model["model"] = json!("different-model");
+    let wrong_model = app
+        .clone()
+        .oneshot(
+            with_key_mode(request(chat, "4"), Some(&active))
+                .body(Body::from(wrong_model.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_model.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(wrong_model.into_body(), 8192)
+        .await
+        .unwrap();
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        error["error"]["message"],
+        "Encrypted request model does not match the attested model",
+    );
+
+    let requests = [
+        (
+            "missing pin",
+            &app,
+            request(chat, "4").header("x-key-mode", "ephemeral"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "duplicate mode",
+            &app,
+            with_key_mode(request(chat, "4"), Some(&active)).header("x-key-mode", "ephemeral"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "duplicate pin",
+            &app,
+            with_key_mode(request(chat, "4"), Some(&active))
+                .header("x-model-pub-key", &active.signing_public_key),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "malformed pin",
+            &app,
+            request(chat, "4")
+                .header("x-key-mode", "ephemeral")
+                .header("x-model-pub-key", "invalid"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "legacy version",
+            &app,
+            with_key_mode(request(chat, "3"), Some(&active)),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "unsupported endpoint",
+            &app,
+            with_key_mode(
+                request(vllm_proxy_rs::routes::ROUTE_TOKENIZE, "4"),
+                Some(&active),
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "feature disabled",
+            &disabled,
+            with_key_mode(request(chat, "4"), Some(&active)),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "ciphertext for the retired key relabeled with the active pin",
+            &app,
+            with_key_mode(request(chat, "4"), Some(&active)),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "mode stripped from the old ciphertext",
+            &app,
+            request(chat, "4"),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+
+    for (name, app, request, status) in requests {
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(envelope.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{name}");
+        if status == StatusCode::CONFLICT {
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["code"], "stale_model_key", "{name}");
+            assert_eq!(
+                error["error"]["key_fingerprint"],
+                sha256_hex(&active.signing_address_bytes),
+                "{name}",
+            );
+        }
+    }
+
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate() {
+    use vllm_proxy_rs::attestation::AttestationCache;
+    use vllm_proxy_rs::types::{AttestationReport, ModelKeyMode};
+
+    let default = common::test_signing_pair();
+    let ephemeral = Arc::new(Ed25519Context::generate());
+    let ecdsa = Arc::new(EcdsaContext::generate());
+    let cache = Arc::new(AttestationCache::new(300));
+    let report = |algo: &str, address: &str, public_key: &str, key_mode| AttestationReport {
+        model_name: "test-model".into(),
+        signing_address: address.into(),
+        signing_algo: algo.into(),
+        signing_public_key: public_key.into(),
+        key_mode,
+        request_nonce: "00".repeat(32),
+        intel_quote: "test quote".into(),
+        nvidia_payload: String::new(),
+        event_log: json!({}),
+        info: json!({}),
+        tls_cert_fingerprint: None,
+    };
+    cache
+        .set(
+            "ed25519",
+            false,
+            report(
+                "ed25519",
+                &default.ed25519.signing_address,
+                &default.ed25519.signing_public_key,
+                None,
+            ),
+            None,
+            None,
+        )
+        .await;
+    cache
+        .set(
+            "ed25519",
+            false,
+            report(
+                "ed25519",
+                &ephemeral.signing_address,
+                &ephemeral.signing_public_key,
+                Some(ModelKeyMode::Ephemeral),
+            ),
+            None,
+            None,
+        )
+        .await;
+    cache
+        .set(
+            "ecdsa",
+            false,
+            report(
+                "ecdsa",
+                &ecdsa.signing_address,
+                &ecdsa.signing_public_key,
+                Some(ModelKeyMode::Ephemeral),
+            ),
+            None,
+            None,
+        )
+        .await;
+
+    let mock_url = "http://127.0.0.1:1";
+    let app = common::build_test_app(
+        mock_url,
+        common::TestAppOptions {
+            ephemeral_signer: Some(EphemeralSigner::Ed25519(Arc::clone(&ephemeral))),
+            attestation_cache: Some(Arc::clone(&cache)),
+            ..Default::default()
+        },
+    );
+    let disabled = common::build_test_app(
+        mock_url,
+        common::TestAppOptions {
+            attestation_cache: Some(Arc::clone(&cache)),
+            ..Default::default()
+        },
+    );
+    let ecdsa_app = common::build_test_app(
+        mock_url,
+        common::TestAppOptions {
+            ephemeral_signer: Some(EphemeralSigner::Ecdsa(Arc::clone(&ecdsa))),
+            attestation_cache: Some(cache),
+            ..Default::default()
+        },
+    );
+    let request = |query: &str| {
+        Request::builder()
+            .uri(format!("/v1/attestation/report?{query}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let default_response = app
+        .clone()
+        .oneshot(request("signing_algo=ed25519"))
+        .await
+        .unwrap();
+    let ephemeral_response = app
+        .clone()
+        .oneshot(request("key_mode=ephemeral&signing_algo=ed25519"))
+        .await
+        .unwrap();
+    let query = format!(
+        "key_mode=ephemeral&signing_algo=ecdsa&signing_public_key={}",
+        ecdsa.signing_public_key,
+    );
+    let ecdsa_response = ecdsa_app.clone().oneshot(request(&query)).await.unwrap();
+
+    for (response, public_key, mode) in [
+        (default_response, &default.ed25519.signing_public_key, None),
+        (
+            ephemeral_response,
+            &ephemeral.signing_public_key,
+            Some("ephemeral"),
+        ),
+        (ecdsa_response, &ecdsa.signing_public_key, Some("ephemeral")),
+    ] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["signing_public_key"], *public_key);
+        assert_eq!(report["key_mode"].as_str(), mode);
+        assert_eq!(report["all_attestations"][0]["key_mode"].as_str(), mode);
+    }
+
+    let denied = [
+        (
+            &app,
+            "key_mode=ephemeral&signing_algo=ecdsa",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &app,
+            "key_mode=ephemeral&include_tls_fingerprint=true",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &disabled,
+            "key_mode=ephemeral",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &ecdsa_app,
+            "key_mode=ephemeral&signing_algo=ecdsa&signing_public_key=00",
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    for (router, query, status) in denied {
+        let response = router.clone().oneshot(request(query)).await.unwrap();
+        assert_eq!(response.status(), status, "{query}");
+    }
 }

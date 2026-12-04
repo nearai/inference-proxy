@@ -184,6 +184,7 @@ fn single_model_state(process: model_list::Process<'_>) -> AppState {
         Duration::from_secs(config.backend_probe_interval_secs) * 3,
     ));
     AppState {
+        ephemeral_signer: None,
         signing: Arc::new(signing),
         cache: Arc::new(cache::ChatCache::new(
             &config.model_name,

@@ -5,8 +5,9 @@ use axum::Json;
 use serde::Deserialize;
 
 use crate::attestation::AttestationResult;
+use crate::encryption::EncryptionAlgo;
 use crate::error::AppError;
-use crate::types::AttestationResponse;
+use crate::types::{AttestationResponse, ModelKeyMode};
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -14,6 +15,8 @@ pub struct AttestationQuery {
     pub signing_algo: Option<String>,
     pub nonce: Option<String>,
     pub signing_address: Option<String>,
+    pub signing_public_key: Option<String>,
+    pub key_mode: Option<ModelKeyMode>,
     /// Include TLS certificate fingerprint in the report data.
     /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || cert_fingerprint).
     pub include_tls_fingerprint: Option<bool>,
@@ -30,35 +33,59 @@ pub async fn attestation_report(
                 .to_string(),
         ));
     }
-    let signing_algo = query.signing_algo.as_deref().unwrap_or("ecdsa");
+    let fallback_algo = if query.key_mode.is_some() {
+        "ed25519"
+    } else {
+        "ecdsa"
+    };
+    let signing_algo = query.signing_algo.as_deref().unwrap_or(fallback_algo);
 
-    if signing_algo != "ecdsa" && signing_algo != "ed25519" {
-        return Err(AppError::BadRequest(
-            "Invalid signing algorithm. Must be 'ed25519' or 'ecdsa'".to_string(),
+    let algo = match signing_algo {
+        "ecdsa" => EncryptionAlgo::Ecdsa,
+        "ed25519" => EncryptionAlgo::Ed25519,
+        _ => {
+            return Err(AppError::BadRequest(
+                "Invalid signing algorithm. Must be 'ed25519' or 'ecdsa'".into(),
+            ))
+        }
+    };
+    let (signing_address, signing_address_bytes, signing_public_key): (&str, &[u8], &str) =
+        match (query.key_mode, algo) {
+            (Some(ModelKeyMode::Ephemeral), _) => state
+                .ephemeral_signer
+                .as_ref()
+                .filter(|signer| signer.algorithm() == algo)
+                .ok_or(AppError::EphemeralModelKeyUnavailable)?
+                .identity(),
+            (None, EncryptionAlgo::Ecdsa) => (
+                &state.signing.ecdsa.signing_address,
+                &state.signing.ecdsa.signing_address_bytes,
+                &state.signing.ecdsa.signing_public_key,
+            ),
+            (None, EncryptionAlgo::Ed25519) => (
+                &state.signing.ed25519.signing_address,
+                &state.signing.ed25519.signing_address_bytes,
+                &state.signing.ed25519.signing_public_key,
+            ),
+        };
+
+    if query
+        .signing_address
+        .as_deref()
+        .is_some_and(|address| !signing_address.eq_ignore_ascii_case(address))
+    {
+        return Err(AppError::NotFound(
+            "Signing address not found on this server".into(),
         ));
     }
-
-    let (signing_address, signing_address_bytes, signing_public_key) = match signing_algo {
-        "ecdsa" => (
-            state.signing.ecdsa.signing_address.clone(),
-            state.signing.ecdsa.signing_address_bytes.clone(),
-            state.signing.ecdsa.signing_public_key.clone(),
-        ),
-        "ed25519" => (
-            state.signing.ed25519.signing_address.clone(),
-            state.signing.ed25519.signing_address_bytes.clone(),
-            state.signing.ed25519.signing_public_key.clone(),
-        ),
-        _ => unreachable!(),
-    };
-
-    // If signing_address is specified and doesn't match, return 404
-    if let Some(requested_addr) = &query.signing_address {
-        if signing_address.to_lowercase() != requested_addr.to_lowercase() {
-            return Err(AppError::NotFound(
-                "Signing address not found on this server".to_string(),
-            ));
-        }
+    if query
+        .signing_public_key
+        .as_deref()
+        .is_some_and(|key| !signing_public_key.eq_ignore_ascii_case(key))
+    {
+        return Err(AppError::NotFound(
+            "Signing public key not found on this server".into(),
+        ));
     }
 
     let include_tls = query.include_tls_fingerprint.unwrap_or(false);
@@ -76,6 +103,10 @@ pub async fn attestation_report(
     } else {
         None
     };
+    if query.key_mode.is_some() && include_tls && tls_fp_snapshot.is_none() {
+        return Err(AppError::EphemeralModelKeyUnavailable);
+    }
+
     let compose = state
         .config
         .compose_manager_url
@@ -84,10 +115,11 @@ pub async fn attestation_report(
     let (result, cm_attestation) = crate::attestation::generate_attestation_with_compose(
         crate::attestation::AttestationParams {
             model_name: &state.config.model_name,
-            signing_address: &signing_address,
+            signing_address,
             signing_algo,
-            signing_public_key: &signing_public_key,
-            signing_address_bytes: &signing_address_bytes,
+            signing_public_key,
+            signing_address_bytes,
+            key_mode: query.key_mode,
             nonce: query.nonce.as_deref(),
             gpu_no_hw_mode: state.config.gpu_no_hw_mode,
             tls_cert_fingerprint: tls_fp_snapshot.as_deref(),
@@ -116,7 +148,11 @@ pub async fn attestation_report(
         )
             .into_response()),
         AttestationResult::Fresh(report) => {
-            let ohttp_attestation = state.ohttp_attestation_ed25519.clone();
+            let ohttp_attestation = if query.key_mode.is_none() {
+                state.ohttp_attestation_ed25519.clone()
+            } else {
+                None
+            };
 
             // Cache nonce-less reports so subsequent requests get the full response
             // including compose-manager attestation.

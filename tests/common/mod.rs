@@ -14,6 +14,8 @@ pub(crate) struct TestAppOptions {
     pub(crate) rerank_url_override: Option<String>,
     pub(crate) rerank_limiter: Option<Arc<rerank_limit::RerankLimiter>>,
     pub(crate) min_e2ee_version: Option<u8>,
+    pub(crate) ephemeral_signer: Option<signing::EphemeralSigner>,
+    pub(crate) attestation_cache: Option<Arc<vllm_proxy_rs::attestation::AttestationCache>>,
     pub(crate) web_context_search_url: Option<String>,
     pub(crate) web_context_search_api_key: Option<String>,
     pub(crate) first_token_deadline_ms: Option<u64>,
@@ -117,6 +119,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
+        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -191,6 +194,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
     ]));
 
     let state = AppState {
+        ephemeral_signer: options.ephemeral_signer,
         models: None,
         api_key_cache: Default::default(),
         rerank_limiter: options.rerank_limiter.unwrap_or_default(),
@@ -198,7 +202,9 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(chat_cache),
-        attestation_cache: Arc::new(vllm_proxy_rs::attestation::AttestationCache::new(300)),
+        attestation_cache: options
+            .attestation_cache
+            .unwrap_or_else(|| Arc::new(vllm_proxy_rs::attestation::AttestationCache::new(300))),
         http_client,
         backend_client,
         metrics_handle,

@@ -30,6 +30,48 @@ top-level keys are rejected with `400 Bad Request`:
 Multipart uploads (`/v1/images/edits`, `/v1/audio/transcriptions`) are rejected
 with `400 Bad Request` under `X-Encryption-Version: 4`.
 
+### Ephemeral model key mode
+
+When enabled with `VLLM_PROXY_EPHEMERAL_MODEL_KEYS=1` on a single-model TEE
+proxy, ephemeral mode uses one in-memory signer for the lifetime of the
+process. Ed25519 is the default and supplies a derived X25519 request key.
+Select ECDSA with `VLLM_PROXY_EPHEMERAL_SIGNING_ALGO=ecdsa` to use the
+signer's secp256k1 key for both encryption and receipts.
+
+Request `GET /v1/attestation/report` with `key_mode=ephemeral`,
+`signing_algo=ed25519` or `signing_algo=ecdsa`, and a fresh 32-byte hex nonce. Verify the quote and
+expected measurements before encrypting to the returned signer. An ephemeral
+report has `key_mode: ephemeral` in JSON; the quote, not the JSON field
+alone, establishes the mode. Its 64-byte report data is:
+
+```text
+SHA-256(algorithm_domain || 0x00 || canonical_public_key
+        || canonical_model_utf8_len_u32_be || canonical_model_utf8
+        || tls_binding)
+    || caller_nonce_32
+
+tls_binding = 0x00
+            | 0x01 || raw_tls_spki_sha256_32
+
+algorithm_domain = UTF8("nearai-ephemeral-ed25519-model-key-v1")        for Ed25519
+                 | UTF8("nearai-ephemeral-ecdsa-model-key-v1")  for ECDSA
+canonical_public_key = 32 raw bytes for Ed25519
+                     | 64 bytes secp256k1 X || Y for ECDSA
+```
+
+For a request, use the exact model ID bound by the quote, send
+`X-Key-Mode: ephemeral`, and pin the hex-encoded canonical public key in
+`X-Model-Pub-Key`, in addition to the regular v4 headers.
+The proxy rejects a pin it can no longer serve with HTTP 409 and
+`error.code = "stale_model_key"`. Refresh evidence before retrying. The
+proxy does not fall back to the default key. Fetch the receipt using the
+selected signing algorithm and verify it against the original attestation.
+For ECDSA, verify that the reported signer address is derived from the
+quote-bound secp256k1 public key.
+
+A later compromise of the live process key can expose captures from that
+process's lifetime. This mode does not provide per-request forward secrecy.
+
 ### Request framing, padding, and AAD
 
 The plaintext inside `encrypted_request` is a binary frame padded with zero

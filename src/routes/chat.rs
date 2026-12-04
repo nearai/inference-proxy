@@ -84,6 +84,11 @@ async fn serve(
         &headers,
         state.config.min_e2ee_version,
     )?;
+    let ephemeral_signer = crate::ephemeral_keys::select_signer(
+        &headers,
+        enc_ctx.as_ref(),
+        state.ephemeral_signer.as_ref(),
+    )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
     // Always hash the exact wire bytes received by this proxy.
@@ -102,11 +107,12 @@ async fn serve(
     // Decrypt before mutating proxy-controlled fields so v4 outer allowlist
     // validation sees the raw envelope and sanitization covers the inner JSON.
     let active_enc = match enc_ctx {
-        Some(ctx) => Some(encryption::decrypt_request(
+        Some(ctx) => Some(encryption::decrypt_request_with_signer(
             &mut request_json,
             Endpoint::ChatCompletions,
             ctx,
             &state.signing,
+            ephemeral_signer.map(|signer| (signer, state.config.model_name.as_str())),
             &state.e2ee_replay_cache,
         )?),
         None => None,

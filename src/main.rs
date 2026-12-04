@@ -352,7 +352,12 @@ async fn main() -> anyhow::Result<()> {
 
     // Build app state
     let model_name = config.model_name.clone();
+    let ephemeral_signer = config
+        .ephemeral_model_keys
+        .map(signing::EphemeralSigner::generate);
+
     let state = AppState {
+        ephemeral_signer,
         api_key_cache: Default::default(),
         e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
         rerank_limiter: Arc::new(vllm_proxy_rs::rerank_limit::RerankLimiter::new(

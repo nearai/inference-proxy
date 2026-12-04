@@ -191,9 +191,9 @@ impl TracingIds {
     }
 
     /// The request id sent to the backend, for log lines, when it differs from
-    /// `request_id` (the direct key path, which the gateway serves). It joins
-    /// this request's lines to the backend's, which log it as their own
-    /// request id. `None` on the trusted path, where the two are the same.
+    /// `request_id` (the direct key path). It joins this request's lines to
+    /// the backend's, which log it as their own request id. `None` on the
+    /// trusted path, where the two are the same.
     pub(crate) fn upstream_request_id_for_logs(&self) -> Option<&str> {
         (self.upstream_request_id != self.request_id).then_some(self.upstream_request_id.as_str())
     }
@@ -224,28 +224,9 @@ fn non_empty(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// When the request reached the proxy, put in the request extensions by
-/// `request_id_middleware`. A deadline that has to cover authentication (a
-/// cloud-api round trip, sometimes retried) and pre-dispatch validation reads
-/// its clock origin here instead of starting it in the route handler.
-#[derive(Clone, Copy, Debug)]
-pub struct RequestStart(pub std::time::Instant);
-
-impl RequestStart {
-    /// The arrival instant a handler extracted, or now when the extension is
-    /// missing. The fallback is taken at dispatch, so the only thing it
-    /// guarantees is that a missing start instant cannot shorten a budget
-    /// measured from it — it does not make a route work without this
-    /// middleware, which the handlers still need for their tracing IDs.
-    pub fn or_now(extracted: Option<axum::Extension<Self>>) -> std::time::Instant {
-        extracted.map_or_else(std::time::Instant::now, |axum::Extension(start)| start.0)
-    }
-}
-
-/// Request ID middleware: parses tracing correlation headers, stores them and
-/// the arrival instant in the request extensions for handlers, attaches the
-/// IDs to the tracing span so every log line carries them, and echoes
-/// `X-Request-Id` back to the caller.
+/// Request ID middleware: parses tracing correlation headers, stores them in
+/// the request extensions for handlers, attaches the IDs to the tracing span so
+/// every log line carries them, and echoes `X-Request-Id` back to the caller.
 ///
 /// The span declares the tenant and caller fields empty; the auth extractor
 /// records them once the caller is known. A [`RequestGuard`] follows the
@@ -254,7 +235,6 @@ impl RequestStart {
 pub async fn request_id_middleware(mut request: Request<axum::body::Body>, next: Next) -> Response {
     let mut tracing_ids = TracingIds::from_headers(request.headers());
     let start = std::time::Instant::now();
-    request.extensions_mut().insert(RequestStart(start));
 
     let http_method = request.method().clone();
     let method = http_method.to_string();

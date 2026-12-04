@@ -9,12 +9,10 @@
 //! OpenRouter providers accept both, so the producer never notices; SGLang
 //! types `JsonSchemaResponseFormat.name` as a required `str` and refuses the
 //! request with a pydantic validation `400` whose sanitised form carries no
-//! field path, which is what the OpenRouter lane saw at up to ~9k/h from
-//! 2026-09-25 (nearai/inference-proxy#279). On OpenRouter every such 400 is a
-//! request served by another provider instead.
+//! field path (nearai/inference-proxy#279).
 //!
-//! The proxy repairs the object in place before dispatch, on every lane, the
-//! way [`crate::tool_calls::normalize_tool_call_arguments`] repairs tool-call
+//! The proxy repairs the object in place before dispatch, the way
+//! [`crate::tool_calls::normalize_tool_call_arguments`] repairs tool-call
 //! history:
 //!
 //! * `json_schema` is an object without `name` but with a wrapper key

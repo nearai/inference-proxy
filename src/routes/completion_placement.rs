@@ -1,134 +1,179 @@
-use crate::admission::{Permit, RejectReason};
+use tracing::debug;
+
 use crate::backend_affinity::{ConversationKey, ReplicaHint};
-use crate::backend_pool::{BackendGuard, Policy, SelectionRefusal};
-use crate::context_tier::{ContextTier, TierDecision};
+use crate::backend_pool::{BackendGuard, Policy};
 use crate::error::AppError;
-use crate::model_list::ModelView;
 use crate::proxy::ConnectFailover;
 use crate::AppState;
+
+/// `Retry-After` when no backend can take the request.
+const REFUSAL_RETRY_AFTER_SECS: u64 = 1;
+
+/// The log target of the refusal line.
+const REFUSAL_TARGET: &str = "vllm_proxy_rs::admission";
 
 /// Placement resources shared by chat and text completions for the lifetime
 /// of their upstream request.
 pub(super) struct PlacedCompletion {
     pub url: String,
     pub backend_guard: BackendGuard,
-    pub admission: Option<Permit>,
     pub connect_failover: Option<ConnectFailover>,
 }
 
-/// Admit and place one chat or text-completion request.
+/// Place one chat or text-completion request on a backend.
 ///
 /// The routes retain request adaptation and transport choices. This function
-/// owns the common gateway policy that must stay aligned across both routes.
-/// Budget, share, back-pressure, engine view and pool are `model`'s own, so
-/// one model at its limit refuses nothing for another.
+/// owns the placement policy that must stay aligned across both routes.
 pub(super) fn place_completion(
     state: &AppState,
-    model: &ModelView<'_>,
     path: &'static str,
-    tier: Option<TierDecision>,
     affinity_key: Option<ConversationKey>,
     hint: ReplicaHint,
 ) -> Result<PlacedCompletion, AppError> {
-    let strict = model.backend_tier_strict;
-    let admission = model.admission.try_admit(model.backend_pool, tier)?;
-    let limits = model.admission.backend_limits(model.backend_pool);
-    let mut restrict = tier.and_then(|decision| decision.restrict);
-    let requested_tier = tier.map(|decision| decision.estimated);
-    let avoid = |index: usize| model.admission.backend_saturated(index);
-    let engine = |index: usize| model.admission.engine(index);
-    let policy_for = |tier| Policy {
+    let policy = Policy {
         max_conns: state.config.backend_max_inflight,
-        max_conns_by_backend: limits.as_deref(),
-        requested_tier,
-        avoid: &avoid,
-        engine: &engine,
-        tier,
-        hold_pin_at_limit: model.affinity_hold_at_limit,
     };
-    let place = |tier| {
-        model.backend_affinity.try_place(
-            model.backend_pool,
-            affinity_key,
-            hint,
-            path,
-            &policy_for(tier),
-        )
+    let Some(placement) =
+        state
+            .backend_affinity
+            .place(&state.backend_pool, affinity_key, hint, path, &policy)
+    else {
+        return Err(refused());
     };
-
-    let mut placement = place(restrict);
-    // A tier can empty after the initial decision when its final backend is
-    // marked unhealthy. Fall back to the remaining fleet rather than refuse
-    // (non-strict only: strict's `recheck_restriction` never returns `None`,
-    // so this never widens the search there).
-    if placement.is_err()
-        && restrict.is_some_and(|tier| {
-            crate::context_tier::recheck_restriction(model.backend_pool, tier, strict).is_none()
-        })
-    {
-        restrict = None;
-        placement = place(None);
-    }
-    let placement = match placement {
-        Ok(placement) => placement,
-        Err(refusal) => {
-            // `restrict` can only still be `Some(tier)` here with `tier`
-            // truly empty in strict mode (non-strict already cleared it
-            // above whenever that was the reason placement failed): refuse
-            // deterministically instead of the generic host-share rejection,
-            // which is for backends that exist but are full or steered
-            // around, not for a tier with none at all.
-            //
-            // Gated on `strict` explicitly rather than leaning on `restrict`
-            // alone: a concurrent request can empty the tier between the
-            // widening check above and here even in non-strict mode, and
-            // this block must not fire for that race — non-strict behavior
-            // must stay exactly what it was before strict mode existed.
-            if strict {
-                if let Some(tier) = restrict {
-                    if model.backend_pool.healthy_count_in(Some(tier)) == 0 {
-                        return Err(match admission.as_ref() {
-                            Some(permit) => AppError::from(permit.reject_tier_unavailable()),
-                            None => {
-                                AppError::tier_unavailable(state.config.admission_retry_after_secs)
-                            }
-                        });
-                    }
-                }
-            }
-            // The reason is the selection's own, not a re-read of the load.
-            return Err(AppError::from(model.admission.reject(match refusal {
-                SelectionRefusal::PinnedAtLimit => RejectReason::PinnedHostLimit,
-                SelectionRefusal::Other => RejectReason::HostShare,
-            })));
-        }
-    };
-    if let Some(permit) = admission.as_ref() {
-        if placement.guard.backend().tier == ContextTier::Base {
-            if let Err(rejected) = permit.count_as_base() {
-                return Err(AppError::from(rejected));
-            }
-        }
-        permit.attach_backend(placement.index);
-    }
     let connect_failover = state
         .config
         .backend_connect_failover
         .then(|| ConnectFailover {
-            pool: model.backend_pool.clone(),
+            pool: state.backend_pool.clone(),
             path,
             index: placement.index,
-            tier: restrict,
-            strict,
-            retry_after_secs: state.config.admission_retry_after_secs,
             max_conns: state.config.backend_max_inflight,
-            affinity: affinity_key.map(|key| (model.backend_affinity.clone(), key)),
+            affinity: affinity_key.map(|key| (state.backend_affinity.clone(), key)),
         });
 
     Ok(PlacedCompletion {
         url: placement.url,
         backend_guard: placement.guard,
-        admission,
         connect_failover,
     })
+}
+
+/// Every backend is at its bound (`VLLM_BACKEND_MAX_INFLIGHT`) or unhealthy:
+/// the request is refused before anything is sent.
+fn refused() -> AppError {
+    const REASON: &str = "host_share";
+    metrics::counter!("admission_rejections_total", "reason" => REASON).increment(1);
+    debug!(
+        target: REFUSAL_TARGET,
+        reason = REASON,
+        "Lane request refused at admission"
+    );
+    AppError::Overloaded {
+        reason: REASON,
+        retry_after_secs: REFUSAL_RETRY_AFTER_SECS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::response::IntoResponse;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl Logs {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_a_counted_429_with_retry_after_one() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let refusal = metrics::with_local_recorder(&recorder, refused);
+        assert!(
+            handle
+                .render()
+                .contains("admission_rejections_total{reason=\"host_share\"} 1\n"),
+            "{}",
+            handle.render()
+        );
+
+        let response = refusal.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "overloaded");
+    }
+
+    #[test]
+    fn a_refusal_writes_one_debug_line() {
+        // tracing caches a callsite's interest for the whole process, and while
+        // exactly one subscriber is registered it derives that from the calling
+        // thread's default: another test's thread, which has none, would switch
+        // this callsite off for this capture too. A second registered dispatcher
+        // makes it ask every registered subscriber instead.
+        let _registered = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let _ = refused();
+        drop(guard);
+        assert_eq!(
+            logs.text(),
+            "DEBUG vllm_proxy_rs::admission: Lane request refused at admission reason=\"host_share\"\n"
+        );
+
+        // And as JSON (`LOG_FORMAT=json`).
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .without_time()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let _ = refused();
+        drop(guard);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&logs.text()).unwrap(),
+            serde_json::json!({
+                "level": "DEBUG",
+                "target": "vllm_proxy_rs::admission",
+                "fields": {
+                    "message": "Lane request refused at admission",
+                    "reason": "host_share",
+                },
+            })
+        );
+    }
 }

@@ -116,17 +116,16 @@ async fn bind_key(key: Arc<ReportKey>, host_id: String, skip: bool) {
     }
 }
 
-/// Backend base URLs in publisher order: base backends first, then
-/// long-context. Slot index `i` becomes `ReplicaState.index == i as u32`.
+/// Backend base URLs in publisher order, which is pool order. Slot index `i`
+/// becomes `ReplicaState.index == i as u32`.
 fn publisher_urls(pool: &BackendPool) -> Vec<String> {
     pool.backends().iter().map(|b| b.base_url.clone()).collect()
 }
 
 /// Spawns the background task that publishes one signed host frame to Redis
-/// every `cfg.interval`. Replica index `i` is backend `i` of `pool` (base
-/// backends first, then long-context). Never blocks the caller: key binding
-/// runs in its own task and the first Redis connect happens inside the
-/// publish task, so neither delays the other.
+/// every `cfg.interval`. Replica index `i` is backend `i` of `pool`. Never
+/// blocks the caller: key binding runs in its own task and the first Redis
+/// connect happens inside the publish task, so neither delays the other.
 pub fn spawn_replica_state_publisher(
     cfg: ReplicaStateConfig,
     pool: Arc<BackendPool>,
@@ -215,18 +214,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn publisher_urls_are_base_then_long_context() {
-        let pool = BackendPool::with_long_context(
-            vec!["http://b0".into(), "http://b1".into()],
-            vec!["http://l0".into()],
-        );
+    fn publisher_urls_are_in_pool_order() {
+        let pool = BackendPool::new(vec!["http://b0".into(), "http://b1".into()]);
         assert_eq!(
             publisher_urls(&pool),
-            vec![
-                "http://b0".to_string(),
-                "http://b1".to_string(),
-                "http://l0".to_string(),
-            ]
+            vec!["http://b0".to_string(), "http://b1".to_string()]
         );
     }
 

@@ -20,8 +20,7 @@ use std::time::Duration;
 use moka::sync::Cache;
 use serde_json::Value;
 
-use crate::backend_pool::{BackendGuard, BackendPool, Policy, Selection, SelectionRefusal};
-use crate::model_metrics::{model_counter, model_gauge};
+use crate::backend_pool::{BackendGuard, BackendPool, Policy, Selection};
 use crate::vllm_dp_affinity::conversation_key;
 
 const MAX_AFFINITY_ASSIGNMENTS: u64 = 100_000;
@@ -127,83 +126,57 @@ impl BackendConversationAffinity {
     }
 
     /// Pick a backend for `key` — plain least-connections without one — and
-    /// return where the request goes. The `policy` bounds lane requests per
-    /// backend (the admission per-host share), marks backends to steer around
-    /// (engine back-pressure, non-empty engine queue) and supplies the engine
-    /// view: a pinned conversation whose backend is at the bound or avoided is
-    /// moved to the least-loaded eligible backend, and `None` means no backend
-    /// has room. With `policy.hold_pin_at_limit` a pin at the bound is not
-    /// moved: the result is `None` and the assignment stays.
+    /// return where the request goes. The `policy` bounds the completions in
+    /// flight per backend: a pinned conversation whose backend is at the bound
+    /// is moved to the least-loaded eligible backend, and `None` means no
+    /// backend has room.
     ///
     /// `hint` is honoured under the same guard as a pin: the backend must be
-    /// healthy and eligible (tier, admission, not avoided or queueing), and,
-    /// only when there is no engine view, within `max_imbalance` of the
-    /// least-loaded backend.
+    /// healthy, under the bound and within `max_imbalance` of the least-loaded
+    /// backend.
     pub fn place(
         &self,
         pool: &BackendPool,
         key: Option<ConversationKey>,
         hint: ReplicaHint,
         path: &str,
-        policy: &Policy<'_>,
+        policy: &Policy,
     ) -> Option<Placement> {
-        self.try_place(pool, key, hint, path, policy).ok()
-    }
-
-    /// `place` that says why it refused: `PinnedAtLimit` only when the
-    /// conversation's own pin was held (never for a refused replica hint).
-    pub fn try_place(
-        &self,
-        pool: &BackendPool,
-        key: Option<ConversationKey>,
-        hint: ReplicaHint,
-        path: &str,
-        policy: &Policy<'_>,
-    ) -> Result<Placement, SelectionRefusal> {
         match hint {
             ReplicaHint::Absent => {}
             ReplicaHint::Invalid => {
-                model_counter!(pool.model(), "placement_hint_overridden_total", "reason" => "invalid")
+                metrics::counter!("placement_hint_overridden_total", "reason" => "invalid")
                     .increment(1);
             }
             ReplicaHint::Index(i) if i >= pool.len() => {
-                model_counter!(pool.model(), "placement_hint_overridden_total", "reason" => "invalid")
+                metrics::counter!("placement_hint_overridden_total", "reason" => "invalid")
                     .increment(1);
             }
             ReplicaHint::Index(i) => {
-                // A hint is not a pin: it keeps its own guard, hold or not.
-                let hint_policy = Policy {
-                    hold_pin_at_limit: false,
-                    ..*policy
-                };
-                let sel = pool.try_select_with_preference_bounded(
-                    Some(i),
-                    self.max_imbalance,
-                    &hint_policy,
-                );
+                let sel = pool.select_with_preference_bounded(Some(i), self.max_imbalance, policy);
                 match sel {
-                    Ok(sel) if sel.index == i => {
-                        model_counter!(pool.model(), "placement_hint_honored_total").increment(1);
+                    Some(sel) if sel.index == i => {
+                        metrics::counter!("placement_hint_honored_total").increment(1);
                         if let Some(k) = key {
                             if self.enabled {
                                 self.repin(k, i);
                             }
                         }
-                        return Ok(Placement::new(sel, path));
+                        return Some(Placement::new(sel, path));
                     }
-                    Ok(sel) => {
+                    Some(sel) => {
                         let reason = if !pool.backends()[i].healthy.load(Ordering::Relaxed) {
                             "unhealthy"
                         } else {
                             "imbalance"
                         };
-                        model_counter!(pool.model(), "placement_hint_overridden_total", "reason" => reason)
+                        metrics::counter!("placement_hint_overridden_total", "reason" => reason)
                             .increment(1);
                         // Drop the probe selection first so its guard releases
                         // the reservation before the existing path runs.
                         drop(sel);
                     }
-                    Err(_) => {
+                    None => {
                         // Nothing is eligible under `policy` (`pick`'s scan ignores
                         // `preferred`), and the probe already recorded that refusal;
                         // the fallback would only refuse and count it again.
@@ -212,24 +185,22 @@ impl BackendConversationAffinity {
                         } else {
                             "imbalance"
                         };
-                        model_counter!(pool.model(), "placement_hint_overridden_total", "reason" => reason)
+                        metrics::counter!("placement_hint_overridden_total", "reason" => reason)
                             .increment(1);
-                        // The probe never holds a pin, so this is never
-                        // `PinnedAtLimit` even when the pin is also full.
-                        return Err(SelectionRefusal::Other);
+                        return None;
                     }
                 }
             }
         }
 
         let Some(key) = key else {
-            let selection = pool.try_select_with_preference_bounded(None, 0, policy)?;
-            return Ok(Placement::new(selection, path));
+            let selection = pool.select_with_preference_bounded(None, 0, policy)?;
+            return Some(Placement::new(selection, path));
         };
 
         let existing = self.assignments.get(&key);
         let selection =
-            pool.try_select_with_preference_bounded(existing, self.max_imbalance, policy)?;
+            pool.select_with_preference_bounded(existing, self.max_imbalance, policy)?;
         if existing != Some(selection.index) {
             // New conversation, or the pinned backend was unhealthy/overloaded:
             // remember where this turn actually went so the next turn follows
@@ -237,23 +208,20 @@ impl BackendConversationAffinity {
             self.assignments.insert(key, selection.index);
         }
 
-        model_counter!(
-            pool.model(),
+        metrics::counter!(
             "backend_affinity_lookups_total",
             "outcome" => if existing.is_some() { "hit" } else { "miss" }
         )
         .increment(1);
-        model_counter!(
-            pool.model(),
+        metrics::counter!(
             "backend_affinity_selections_total",
             "outcome" => selection.outcome.as_str(),
             "backend" => selection.index.to_string()
         )
         .increment(1);
-        model_gauge!(pool.model(), "backend_affinity_assignments")
-            .set(self.assignments.entry_count() as f64);
+        metrics::gauge!("backend_affinity_assignments").set(self.assignments.entry_count() as f64);
 
-        Ok(Placement::new(selection, path))
+        Some(Placement::new(selection, path))
     }
 
     /// Move a conversation to `index` (connection fail-over placed it there).
@@ -275,21 +243,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    fn share2() -> Policy<'static> {
-        Policy {
-            max_conns: Some(2),
-            ..Policy::NONE
-        }
-    }
-
-    fn avoid_b1() -> Policy<'static> {
-        fn first(index: usize) -> bool {
-            index == 0
-        }
-        Policy {
-            avoid: &first,
-            ..Policy::NONE
-        }
+    fn share2() -> Policy {
+        Policy { max_conns: Some(2) }
     }
 
     fn two_backend_pool() -> BackendPool {
@@ -474,13 +429,13 @@ mod tests {
         assert_eq!(affinity.assignment(&key), Some(1));
     }
 
-    /// Simulate `n` lane requests on backend `index`.
-    fn set_lane_conns(pool: &BackendPool, index: usize, n: u32) {
+    /// Simulate `n` completions on backend `index`.
+    fn set_completion_conns(pool: &BackendPool, index: usize, n: u32) {
         pool.backends()[index]
             .active_conns
             .store(n, Ordering::Relaxed);
         pool.backends()[index]
-            .lane_conns
+            .completion_conns
             .store(n, Ordering::Relaxed);
     }
 
@@ -502,9 +457,9 @@ mod tests {
         assert_eq!(url, "http://b1:8000/v1/chat/completions");
         drop(guard);
 
-        // b1 holds its whole share (2 lane requests in flight): the next turn
+        // b1 holds its whole share (2 completions in flight): the next turn
         // moves to b2 even though the imbalance (2) is within the bound (8).
-        set_lane_conns(&pool, 0, 2);
+        set_completion_conns(&pool, 0, 2);
         let placement = affinity
             .place(
                 &pool,
@@ -519,7 +474,7 @@ mod tests {
         drop(placement);
 
         // Both at the share: nothing to place, with or without a key.
-        set_lane_conns(&pool, 1, 2);
+        set_completion_conns(&pool, 1, 2);
         assert!(affinity
             .place(
                 &pool,
@@ -541,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_conversation_moves_off_an_avoided_host_and_repins() {
+    fn failover_repins_a_conversation_explicitly() {
         let pool = two_backend_pool();
         let affinity = BackendConversationAffinity::new(true, 2, 8, 1_200);
         let key = affinity.key_for_chat_request(&turn(0), "model").unwrap();
@@ -557,23 +512,9 @@ mod tests {
         assert_eq!(placement.index, 0);
         drop(placement);
 
-        // b1 just rejected at engine admission: steer the next turn to b2.
-        let placement = affinity
-            .place(
-                &pool,
-                Some(key),
-                ReplicaHint::Absent,
-                "/v1/chat/completions",
-                &avoid_b1(),
-            )
-            .unwrap();
-        assert_eq!(placement.index, 1);
-        assert_eq!(affinity.assignment(&key), Some(1));
-        drop(placement);
-
         // Fail-over re-pins explicitly.
-        affinity.repin(key, 0);
-        assert_eq!(affinity.assignment(&key), Some(0));
+        affinity.repin(key, 1);
+        assert_eq!(affinity.assignment(&key), Some(1));
     }
 
     #[test]
@@ -671,20 +612,6 @@ mod tests {
     }
 
     #[test]
-    fn hint_outside_requested_tier_is_not_honoured() {
-        let pool = BackendPool::with_long_context(vec!["http://b".into()], vec!["http://l".into()]);
-        let aff = BackendConversationAffinity::new(false, 2, 8, 60);
-        let policy = Policy {
-            tier: Some(crate::context_tier::ContextTier::Base),
-            ..Policy::NONE
-        };
-        let p = aff
-            .place(&pool, None, ReplicaHint::Index(1), "/x", &policy)
-            .unwrap();
-        assert_eq!(p.index, 0);
-    }
-
-    #[test]
     fn honoured_hint_repins_conversation() {
         let pool = BackendPool::new(vec!["http://a".into(), "http://b".into()]);
         let aff = BackendConversationAffinity::new(true, 2, 8, 60);
@@ -700,113 +627,14 @@ mod tests {
         assert_eq!(next.index, 1);
     }
 
-    #[test]
-    fn hint_with_engine_view_holds_on_busy_but_not_queueing_backend() {
-        let pool = two_backend_pool();
-        set_lane_conns(&pool, 1, 20);
-        let engine = |_: usize| Some((5, 0));
-        fn not_avoided(_: usize) -> bool {
-            false
-        }
-        let policy = Policy {
-            avoid: &not_avoided,
-            engine: &engine,
-            ..Policy::NONE
-        };
-        let aff = BackendConversationAffinity::new(false, 2, 8, 60);
-        let p = aff
-            .place(&pool, None, ReplicaHint::Index(1), "/x", &policy)
-            .unwrap();
-        assert_eq!(p.index, 1);
-    }
-
-    #[test]
-    fn hint_to_queueing_backend_is_overridden() {
-        let pool = two_backend_pool();
-        set_lane_conns(&pool, 1, 20);
-        let engine = |_: usize| Some((5, 0));
-        fn avoided(index: usize) -> bool {
-            index == 1
-        }
-        let policy = Policy {
-            avoid: &avoided,
-            engine: &engine,
-            ..Policy::NONE
-        };
-        let aff = BackendConversationAffinity::new(false, 2, 8, 60);
-        let p = aff
-            .place(&pool, None, ReplicaHint::Index(1), "/x", &policy)
-            .unwrap();
-        assert_eq!(p.index, 0);
-    }
-
     /// A hint on a saturated pool refuses once, without running the fallback.
     #[test]
     fn saturated_pool_with_hint_still_refuses_cleanly() {
         let pool = two_backend_pool();
         let aff = BackendConversationAffinity::new(false, 2, 8, 60);
-        let policy = Policy {
-            max_conns: Some(0),
-            ..Policy::NONE
-        };
+        let policy = Policy { max_conns: Some(0) };
         assert!(aff
             .place(&pool, None, ReplicaHint::Index(0), "/x", &policy)
             .is_none());
-    }
-
-    #[test]
-    fn hold_keeps_the_pin_at_the_limit_and_default_moves_it() {
-        let pool = two_backend_pool();
-        let affinity = BackendConversationAffinity::new(true, 2, 8, 1_200);
-        let key = affinity.key_for_chat_request(&turn(0), "model").unwrap();
-        let first = affinity
-            .place(&pool, Some(key), ReplicaHint::Absent, "/x", &share2())
-            .unwrap();
-        let pinned = first.index;
-        drop(first);
-        set_lane_conns(&pool, pinned, 2);
-        let hold = Policy {
-            hold_pin_at_limit: true,
-            ..share2()
-        };
-
-        assert_eq!(
-            affinity
-                .try_place(&pool, Some(key), ReplicaHint::Absent, "/x", &hold)
-                .err(),
-            Some(SelectionRefusal::PinnedAtLimit)
-        );
-        // A refused hint probe is not the pin's refusal, even with the pin full.
-        set_lane_conns(&pool, 1 - pinned, 2);
-        assert_eq!(
-            affinity
-                .try_place(
-                    &pool,
-                    Some(key),
-                    ReplicaHint::Index(1 - pinned),
-                    "/x",
-                    &hold
-                )
-                .err(),
-            Some(SelectionRefusal::Other)
-        );
-        set_lane_conns(&pool, 1 - pinned, 0);
-        assert_eq!(affinity.assignment(&key), Some(pinned), "no re-pin");
-
-        // A replica hint keeps its own rules: it is not a pin.
-        let other = 1 - pinned;
-        let hinted = affinity
-            .place(&pool, Some(key), ReplicaHint::Index(other), "/x", &hold)
-            .unwrap();
-        assert_eq!(hinted.index, other);
-        drop(hinted);
-        affinity.repin(key, pinned);
-
-        // Without the hold the same state moves the conversation.
-        let moved = affinity
-            .place(&pool, Some(key), ReplicaHint::Absent, "/x", &share2())
-            .unwrap();
-        assert_eq!(moved.index, other);
-        assert_eq!(affinity.assignment(&key), Some(other));
     }
 }

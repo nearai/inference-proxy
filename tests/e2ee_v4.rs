@@ -1273,7 +1273,7 @@ async fn v4_first_event_503_peeks_by_default_and_releases_replay_nonce() {
     );
     let mock_url = spawn_mock_server(mock_router).await;
     let server_signing = common::test_signing_pair();
-    // Default TestAppOptions has stream_error_peek_ms == 0; v4 must still peek.
+    // Default TestAppOptions: v4 must peek without any setting.
     let app = common::build_test_app(&mock_url, common::TestAppOptions::default());
 
     let algo = EncryptionAlgo::Ed25519;
@@ -2181,105 +2181,6 @@ async fn v4_stream_split_first_event_error_after_keepalive_releases_replay_nonce
     )
     .unwrap();
     assert_eq!(r3_json["error"]["code"], "e2ee_replay");
-}
-
-#[tokio::test]
-async fn v4_first_token_deadline_after_dispatch_returns_non_retryable_504_and_commits_nonce() {
-    let mock_router = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async {
-            // Delay past the first-token deadline so the streaming task has
-            // already been spawned and may have dispatched to the engine.
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            (
-                StatusCode::OK,
-                [(
-                    axum::http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                )],
-                "data: [DONE]\n\n",
-            )
-                .into_response()
-        }),
-    );
-    let mock_url = spawn_mock_server(mock_router).await;
-    let server_signing = common::test_signing_pair();
-    let app = common::build_test_app(
-        &mock_url,
-        common::TestAppOptions {
-            first_token_deadline_ms: Some(40),
-            ..Default::default()
-        },
-    );
-
-    let algo = EncryptionAlgo::Ed25519;
-    let client = TestClientKeys::new(91);
-    let client_pub = client.canonical_pub(algo);
-    let server_pub = server_canonical_pub(&server_signing, algo);
-    let nonce = [0x91; 16];
-    let (enc, _) = encrypt_request_envelope_for_client(
-        &json!({
-            "model": "test-model",
-            "stream": true,
-            "messages": [{"role": "user", "content": "slow prefill"}]
-        }),
-        Endpoint::ChatCompletions,
-        "test-model",
-        true,
-        algo,
-        &server_pub,
-        &client_pub,
-        now_unix_secs(),
-        nonce,
-    )
-    .unwrap();
-    let req_bytes = serde_json::to_vec(
-        &json!({"model": "test-model", "stream": true, "encrypted_request": enc}),
-    )
-    .unwrap();
-
-    let r1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("authorization", "Bearer test-token")
-                .header("content-type", "application/json")
-                .header("x-signing-algo", "ed25519")
-                .header("x-client-pub-key", hex::encode(&client_pub))
-                .header("x-encryption-version", "4")
-                .body(Body::from(req_bytes.clone()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r1.status(), StatusCode::GATEWAY_TIMEOUT);
-
-    // Replay nonce must remain committed so retries cannot double-execute.
-    let r2 = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("authorization", "Bearer test-token")
-                .header("content-type", "application/json")
-                .header("x-signing-algo", "ed25519")
-                .header("x-client-pub-key", hex::encode(&client_pub))
-                .header("x-encryption-version", "4")
-                .body(Body::from(req_bytes))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
-    let r2_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(r2.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(r2_json["error"]["code"], "e2ee_replay");
 }
 
 #[tokio::test]

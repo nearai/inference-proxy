@@ -45,33 +45,30 @@ the same process, without environment-variable configuration.
 Request `GET /v1/attestation/report` with `key_mode=ephemeral`,
 `signing_algo=ed25519` or `signing_algo=ecdsa`, and a fresh 32-byte hex nonce. Verify the quote and
 expected measurements before encrypting to the returned signer. An ephemeral
-report has `key_mode: ephemeral` in JSON; the quote, not the JSON field
-alone, establishes the mode. Its 64-byte report data is:
+report has `key_mode: ephemeral` in JSON. Key mode is selected by the request;
+the quote authenticates the signing identity using the same 64-byte layout as
+default mode:
 
 ```text
-SHA-256(algorithm_domain || 0x00 || canonical_public_key
-        || canonical_model_utf8_len_u32_be || canonical_model_utf8
-        || tls_binding)
-    || caller_nonce_32
+without TLS: signing_identity || zero padding to 32 bytes || caller_nonce_32
+with TLS:    SHA-256(signing_identity || raw_tls_spki_sha256_32) || caller_nonce_32
 
-tls_binding = 0x00
-            | 0x01 || raw_tls_spki_sha256_32
-
-algorithm_domain = UTF8("nearai-ephemeral-ed25519-model-key-v1")        for Ed25519
-                 | UTF8("nearai-ephemeral-ecdsa-model-key-v1")  for ECDSA
-canonical_public_key = 32 raw bytes for Ed25519
-                     | 64 bytes secp256k1 X || Y for ECDSA
+signing_identity = 32 raw bytes of the Ed25519 public key
+                 | 20 raw bytes of the ECDSA address
 ```
 
-For a request, use the exact model ID bound by the quote, send
-`X-Key-Mode: ephemeral`, and pin the hex-encoded canonical public key in
-`X-Model-Pub-Key`, in addition to the regular v4 headers.
+The quote does not independently prove the key mode or bind the model ID.
+For ECDSA, validate the supplied secp256k1 public key and require its derived
+address to equal the attested identity before using it for encryption or
+receipt verification.
+
+For a request, use the canonical model ID, send `X-Key-Mode: ephemeral`, and
+pin the hex-encoded canonical public key in `X-Model-Pub-Key`, in addition
+to the regular v4 headers.
 The proxy rejects a pin it can no longer serve with HTTP 409 and
 `error.code = "stale_model_key"`. Refresh evidence before retrying. The
 proxy does not fall back to the default key. Fetch the receipt using the
 selected signing algorithm and verify it against the original attestation.
-For ECDSA, verify that the reported signer address is derived from the
-quote-bound secp256k1 public key.
 
 A later compromise of the live process key can expose captures from that
 process's lifetime. This mode does not provide per-request forward secrecy.

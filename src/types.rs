@@ -38,8 +38,7 @@ pub struct AttestationReport {
     pub event_log: serde_json::Value,
     pub info: serde_json::Value,
     /// SHA-256 hash of the TLS certificate's SPKI, if configured.
-    /// For the default key mode, report_data[..32] hashes the address and fingerprint.
-    /// Ephemeral reports also bind the mode in that digest.
+    /// For both key modes, report_data[..32] hashes the address and fingerprint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_cert_fingerprint: Option<String>,
 }

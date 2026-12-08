@@ -83,7 +83,7 @@ fn start(env: &[(&str, &str)], metrics: Option<PrometheusHandle>) -> Proxy {
     ];
     let backend_pool = Arc::new(backend_pool::BackendPool::new(config.backend_urls.clone()));
     let state = AppState {
-        ephemeral_signer: None,
+        ephemeral_signers: None,
         signing: Arc::new(signing::SigningPair {
             ecdsa: signing::EcdsaContext::from_key_bytes(&ecdsa_key).unwrap(),
             ed25519: signing::Ed25519Context::from_key_bytes(&ed25519_key).unwrap(),

@@ -48,7 +48,6 @@ fn build_proxy_with_state(mock_url: &str, options: ProxyOptions) -> (axum::Route
         options.backend_urls.clone()
     };
     let config = config::Config {
-        ephemeral_model_keys: None,
         replica_state: None,
         model_name: "test-model".to_string(),
         tokens: vec!["test-token".to_string()],
@@ -170,7 +169,7 @@ fn build_proxy_with_state(mock_url: &str, options: ProxyOptions) -> (axum::Route
         1_200,
     ));
     let state = AppState {
-        ephemeral_signer: None,
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),

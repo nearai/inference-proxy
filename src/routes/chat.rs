@@ -53,7 +53,7 @@ pub async fn chat_completions(
     let ephemeral_signer = crate::ephemeral_keys::select_signer(
         &headers,
         enc_ctx.as_ref(),
-        state.ephemeral_signer.as_ref(),
+        state.ephemeral_signers.as_ref(),
     )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 

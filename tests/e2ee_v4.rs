@@ -18,7 +18,9 @@ use vllm_proxy_rs::encryption::v4::{
     decrypt_response_payload_for_client, encrypt_request_envelope_for_client, FrameKind,
 };
 use vllm_proxy_rs::encryption::{EncryptionAlgo, Endpoint};
-use vllm_proxy_rs::signing::{EcdsaContext, Ed25519Context, EphemeralSigner, SigningPair};
+use vllm_proxy_rs::signing::{
+    EcdsaContext, Ed25519Context, EphemeralSigner, EphemeralSigners, SigningPair,
+};
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -237,6 +239,14 @@ async fn chat_non_streaming_v4_round_trip_and_receipts_for_kms_and_ephemeral_key
     );
     let mock_url = spawn_mock_server(mock_router).await;
     let server_signing = common::test_signing_pair();
+    let signers = EphemeralSigners::generate();
+    let app = common::build_test_app(
+        &mock_url,
+        common::TestAppOptions {
+            ephemeral_signers: Some(signers.clone()),
+            ..Default::default()
+        },
+    );
     let cases = [
         (EncryptionAlgo::Ed25519, false),
         (EncryptionAlgo::Ecdsa, false),
@@ -244,14 +254,7 @@ async fn chat_non_streaming_v4_round_trip_and_receipts_for_kms_and_ephemeral_key
         (EncryptionAlgo::Ecdsa, true),
     ];
     for (idx, (algo, ephemeral)) in cases.into_iter().enumerate() {
-        let signer = ephemeral.then(|| EphemeralSigner::generate(algo));
-        let app = common::build_test_app(
-            &mock_url,
-            common::TestAppOptions {
-                ephemeral_signer: signer.clone(),
-                ..Default::default()
-            },
-        );
+        let signer = ephemeral.then(|| signers.signer(algo));
         let client = TestClientKeys::new(10 + idx as u8);
         let client_pub = client.canonical_pub(algo);
         let server_pub = signer.as_ref().map_or_else(
@@ -2615,7 +2618,7 @@ async fn ephemeral_key_mode_rejects_invalid_or_retired_keys_before_inference() {
             StatusCode::BAD_REQUEST,
         ),
         (
-            "feature disabled",
+            "ephemeral keys unavailable",
             &disabled,
             with_key_mode(request(chat, "4"), Some(&active)),
             StatusCode::CONFLICT,
@@ -2723,11 +2726,29 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         )
         .await;
 
+    cache
+        .set(
+            "ecdsa",
+            false,
+            report(
+                "ecdsa",
+                &default.ecdsa.signing_address,
+                &default.ecdsa.signing_public_key,
+                None,
+            ),
+            None,
+            None,
+        )
+        .await;
+
     let mock_url = "http://127.0.0.1:1";
     let app = common::build_test_app(
         mock_url,
         common::TestAppOptions {
-            ephemeral_signer: Some(EphemeralSigner::Ed25519(Arc::clone(&ephemeral))),
+            ephemeral_signers: Some(EphemeralSigners {
+                ed25519: Arc::clone(&ephemeral),
+                ecdsa: Arc::clone(&ecdsa),
+            }),
             attestation_cache: Some(Arc::clone(&cache)),
             ..Default::default()
         },
@@ -2736,14 +2757,6 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         mock_url,
         common::TestAppOptions {
             attestation_cache: Some(Arc::clone(&cache)),
-            ..Default::default()
-        },
-    );
-    let ecdsa_app = common::build_test_app(
-        mock_url,
-        common::TestAppOptions {
-            ephemeral_signer: Some(EphemeralSigner::Ecdsa(Arc::clone(&ecdsa))),
-            attestation_cache: Some(cache),
             ..Default::default()
         },
     );
@@ -2768,9 +2781,26 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         "key_mode=ephemeral&signing_algo=ecdsa&signing_public_key={}",
         ecdsa.signing_public_key,
     );
-    let ecdsa_response = ecdsa_app.clone().oneshot(request(&query)).await.unwrap();
+    let ecdsa_response = app.clone().oneshot(request(&query)).await.unwrap();
+
+    let default_without_algo = app.clone().oneshot(request("")).await.unwrap();
+    let ephemeral_without_algo = app
+        .clone()
+        .oneshot(request("key_mode=ephemeral"))
+        .await
+        .unwrap();
 
     for (response, public_key, mode) in [
+        (
+            default_without_algo,
+            &default.ecdsa.signing_public_key,
+            None,
+        ),
+        (
+            ephemeral_without_algo,
+            &ephemeral.signing_public_key,
+            Some("ephemeral"),
+        ),
         (default_response, &default.ed25519.signing_public_key, None),
         (
             ephemeral_response,
@@ -2792,11 +2822,6 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
     let denied = [
         (
             &app,
-            "key_mode=ephemeral&signing_algo=ecdsa",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            &app,
             "key_mode=ephemeral&include_tls_fingerprint=true",
             StatusCode::SERVICE_UNAVAILABLE,
         ),
@@ -2806,7 +2831,7 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
             StatusCode::SERVICE_UNAVAILABLE,
         ),
         (
-            &ecdsa_app,
+            &app,
             "key_mode=ephemeral&signing_algo=ecdsa&signing_public_key=00",
             StatusCode::NOT_FOUND,
         ),

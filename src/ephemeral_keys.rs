@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::encryption::{EncryptionAlgo, EncryptionContext};
 use crate::error::AppError;
-use crate::signing::EphemeralSigner;
+use crate::signing::{EphemeralSigner, EphemeralSigners};
 
 const KEY_MODE: &str = "x-key-mode";
 const MODEL_PUBLIC_KEY: &str = "x-model-pub-key";
@@ -36,7 +36,7 @@ fn single_header<'a>(
 pub(crate) fn select_signer(
     headers: &HeaderMap,
     encryption: Option<&EncryptionContext>,
-    available_signer: Option<&EphemeralSigner>,
+    available_signers: Option<&EphemeralSigners>,
 ) -> Result<Option<EphemeralSigner>, AppError> {
     match single_header(headers, KEY_MODE)? {
         None => return Ok(None),
@@ -59,15 +59,14 @@ pub(crate) fn select_signer(
         .flatten()
         .ok_or_else(|| AppError::BadRequest("Invalid ephemeral model public key".into()))?;
 
-    let signer = available_signer
-        .filter(|signer| {
-            signer.algorithm() == ctx.algo && pin.eq_ignore_ascii_case(signer.identity().2)
-        })
+    let signer = available_signers
+        .map(|signers| signers.signer(ctx.algo))
+        .filter(|signer| pin.eq_ignore_ascii_case(signer.identity().2))
         .ok_or_else(|| AppError::StaleModelKey {
             fingerprint: hex::encode(Sha256::digest(pin_bytes)),
         })?;
 
-    Ok(Some(signer.clone()))
+    Ok(Some(signer))
 }
 
 pub(crate) fn supported_path(path: &str) -> bool {

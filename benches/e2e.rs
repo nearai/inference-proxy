@@ -104,7 +104,6 @@ fn build_test_app(mock_url: &str) -> axum::Router {
         listen_addr: "127.0.0.1".to_string(),
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
-        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -142,7 +141,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
-        ephemeral_signer: None,
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),

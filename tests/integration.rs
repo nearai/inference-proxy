@@ -258,7 +258,6 @@ fn build_test_app_inner_with_pool(
         listen_addr: "127.0.0.1".to_string(),
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
-        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: options.priority_lower_first,
         priority_size_tiers: options
@@ -317,7 +316,7 @@ fn build_test_app_inner_with_pool(
     );
 
     let state = AppState {
-        ephemeral_signer: None,
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),
@@ -4834,7 +4833,6 @@ fn build_test_app_with_cloud_api_retries(
         listen_addr: "127.0.0.1".to_string(),
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
-        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -4881,7 +4879,7 @@ fn build_test_app_with_cloud_api_retries(
     ]));
 
     let state = AppState {
-        ephemeral_signer: None,
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),
@@ -8119,7 +8117,6 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
         listen_addr: "127.0.0.1".to_string(),
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
-        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -8163,7 +8160,7 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
-        ephemeral_signer: None,
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),
@@ -8651,7 +8648,6 @@ async fn start_ohttp_server_with_options(
         listen_addr: "127.0.0.1".to_string(),
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
-        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -8686,7 +8682,7 @@ async fn start_ohttp_server_with_options(
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
-        ephemeral_signer: None,
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),

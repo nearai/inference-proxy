@@ -49,12 +49,14 @@ pub async fn attestation_report(
             ))
         }
     };
+    let ephemeral_signer = state
+        .ephemeral_signers
+        .as_ref()
+        .map(|signers| signers.signer(algo));
     let (signing_address, signing_address_bytes, signing_public_key): (&str, &[u8], &str) =
         match (query.key_mode, algo) {
-            (Some(ModelKeyMode::Ephemeral), _) => state
-                .ephemeral_signer
+            (Some(ModelKeyMode::Ephemeral), _) => ephemeral_signer
                 .as_ref()
-                .filter(|signer| signer.algorithm() == algo)
                 .ok_or(AppError::EphemeralModelKeyUnavailable)?
                 .identity(),
             (None, EncryptionAlgo::Ecdsa) => (

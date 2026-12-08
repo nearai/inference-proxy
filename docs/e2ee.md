@@ -32,11 +32,15 @@ with `400 Bad Request` under `X-Encryption-Version: 4`.
 
 ### Ephemeral model key mode
 
-When enabled with `VLLM_PROXY_EPHEMERAL_MODEL_KEYS=1` on a single-model TEE
-proxy, ephemeral mode uses one in-memory signer for the lifetime of the
-process. Ed25519 is the default and supplies a derived X25519 request key.
-Select ECDSA with `VLLM_PROXY_EPHEMERAL_SIGNING_ALGO=ecdsa` to use the
-signer's secp256k1 key for both encryption and receipts.
+TEE proxies automatically generate an Ed25519 signer and an ECDSA signer in
+memory at startup. Each key lives for the lifetime of the process. Ephemeral
+mode remains opt-in per request; requests without it keep using the default
+keys. Ephemeral keys are unavailable in development and non-TEE modes.
+
+Ed25519 is the default for ephemeral attestation requests and supplies a derived
+X25519 request key. Request `signing_algo=ecdsa` to use the process-scoped
+secp256k1 key for encryption and receipts. Both algorithms are available from
+the same process, without environment-variable configuration.
 
 Request `GET /v1/attestation/report` with `key_mode=ephemeral`,
 `signing_algo=ed25519` or `signing_algo=ecdsa`, and a fresh 32-byte hex nonce. Verify the quote and

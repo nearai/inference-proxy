@@ -169,6 +169,29 @@ impl Ed25519Context {
     }
 }
 
+/// Process-scoped keys, selected independently for each explicit ephemeral request.
+#[derive(Clone)]
+pub struct EphemeralSigners {
+    pub ed25519: Arc<Ed25519Context>,
+    pub ecdsa: Arc<EcdsaContext>,
+}
+
+impl EphemeralSigners {
+    pub fn generate() -> Self {
+        Self {
+            ed25519: Arc::new(Ed25519Context::generate()),
+            ecdsa: Arc::new(EcdsaContext::generate()),
+        }
+    }
+
+    pub fn signer(&self, algo: EncryptionAlgo) -> EphemeralSigner {
+        match algo {
+            EncryptionAlgo::Ed25519 => EphemeralSigner::Ed25519(Arc::clone(&self.ed25519)),
+            EncryptionAlgo::Ecdsa => EphemeralSigner::Ecdsa(Arc::clone(&self.ecdsa)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum EphemeralSigner {
     Ed25519(Arc<Ed25519Context>),

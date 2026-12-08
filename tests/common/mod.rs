@@ -14,6 +14,7 @@ pub(crate) struct TestAppOptions {
     pub(crate) rerank_limiter: Option<Arc<rerank_limit::RerankLimiter>>,
     pub(crate) min_e2ee_version: Option<u8>,
     pub(crate) ephemeral_signer: Option<signing::EphemeralSigner>,
+    pub(crate) ephemeral_signers: Option<signing::EphemeralSigners>,
     pub(crate) attestation_cache: Option<Arc<vllm_proxy_rs::attestation::AttestationCache>>,
     pub(crate) web_context_search_url: Option<String>,
     pub(crate) web_context_search_api_key: Option<String>,
@@ -112,7 +113,6 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         listen_addr: "127.0.0.1".to_string(),
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
-        ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
@@ -146,7 +146,16 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
     ]));
 
     let state = AppState {
-        ephemeral_signer: options.ephemeral_signer,
+        ephemeral_signers: options.ephemeral_signers.or_else(|| {
+            options.ephemeral_signer.map(|signer| {
+                let mut signers = signing::EphemeralSigners::generate();
+                match signer {
+                    signing::EphemeralSigner::Ed25519(key) => signers.ed25519 = key,
+                    signing::EphemeralSigner::Ecdsa(key) => signers.ecdsa = key,
+                }
+                signers
+            })
+        }),
         api_key_cache: Default::default(),
         rerank_limiter: options.rerank_limiter.unwrap_or_default(),
         config: Arc::new(config),

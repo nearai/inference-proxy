@@ -7,13 +7,12 @@
 //! *lowest* possible value, so once scheduling is on every request must be
 //! tagged, and a client must never be able to pick its own value.
 //!
-//! The rule, with no configuration on the CVM side:
+//! The rule, which needs no configuration:
 //!
 //! - Every chat/completions body gets `priority` set by the proxy; whatever the
 //!   client sent is discarded.
-//! - A caller authenticated with the proxy's own config token (cloud-api, or a
-//!   gateway such as the OpenRouter lane) may pick the value through
-//!   `X-NearAI-Priority`. A gateway sets it from `VLLM_BACKEND_PRIORITY`.
+//! - A caller authenticated with the proxy's own config token may pick the
+//!   value through `X-NearAI-Priority`.
 //! - Everyone else, and trusted callers without the header, get
 //!   [`DEFAULT_PRIORITY`] (0). cloud-api never forwards customer headers, so a
 //!   customer cannot reach the header through it, and a direct customer's
@@ -22,16 +21,15 @@
 //! vLLM's `--scheduling-policy priority` runs the *lowest* value first. A
 //! proxy in front of vLLM sets `VLLM_PROXY_PRIORITY_LOWER_FIRST`, and the
 //! engine then gets the negated value: the header keeps one meaning (higher =
-//! more important) on both engines, so the gateway's `-1` and a reseller
-//! org's `-2` still run after cloud-api's default 0.
+//! more important) on both engines, so a caller's `-1` or `-2` still runs
+//! after the default 0.
 //!
-//! Optionally (`VLLM_PROXY_PRIORITY_SIZE_TIERS`, CVM proxy mode only) a size
-//! bonus is added on top: `combined = caller * CLASS_SCALE + bonus`, bonus in
-//! `0..CLASS_SCALE`, picked from the request's estimated prompt tokens
-//! (`context_tier` estimators), so within one caller class shorter prompts
-//! run ahead of long prefills and no size can lift a request over a higher
-//! class. The `lower_first` negation applies to the combined value. Unset =
-//! off = the values above, untouched.
+//! Optionally (`VLLM_PROXY_PRIORITY_SIZE_TIERS`) a size bonus is added on top:
+//! `combined = caller * CLASS_SCALE + bonus`, bonus in `0..CLASS_SCALE`,
+//! picked from the request's estimated prompt tokens (`prompt_estimate.rs`),
+//! so within one caller class shorter prompts run ahead of long prefills and
+//! no size can lift a request over a higher class. The `lower_first` negation
+//! applies to the combined value. Unset = off = the values above, untouched.
 //! The engine gets `combined`, or `-combined` with `lower_first` (vLLM runs
 //! the lowest value first), so the bonus orders requests the same way on both
 //! engines.
@@ -137,8 +135,8 @@ pub fn apply_size_bonus(
         return;
     };
     let tokens = match kind {
-        BodyKind::Chat => crate::context_tier::chat_estimate(request_json),
-        BodyKind::Completion => crate::context_tier::completion_estimate(request_json),
+        BodyKind::Chat => crate::prompt_estimate::chat_estimate(request_json),
+        BodyKind::Completion => crate::prompt_estimate::completion_estimate(request_json),
     }
     .tokens();
     let (tier, bonus) = tiers.classify(tokens);
@@ -149,7 +147,7 @@ pub fn apply_size_bonus(
     metrics::counter!("request_priority_size_tier_total", "tier" => tier.to_string()).increment(1);
 }
 
-/// Validate an operator-configured priority (`VLLM_BACKEND_PRIORITY`).
+/// Validate a priority header value.
 pub fn validate_priority(raw: &str) -> Result<i64, String> {
     let value: i64 = raw
         .trim()
@@ -246,8 +244,8 @@ mod tests {
 
     #[test]
     fn lower_first_engine_gets_the_negated_value() {
-        // vLLM runs the lowest value first: the gateway's -1 and a reseller's
-        // -2 must land behind cloud-api's 0, a +5 org ahead of it.
+        // vLLM runs the lowest value first: -1 and -2 must land behind the
+        // default 0, +5 ahead of it.
         for (header, engine) in [(Some("-1"), 1), (Some("-2"), 2), (Some("5"), -5), (None, 0)] {
             let mut body = json!({"model": "m", "priority": -999});
             apply_priority(&mut body, &headers(header), true, true);

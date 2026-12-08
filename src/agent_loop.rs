@@ -181,7 +181,7 @@ pub async fn run_chat_completion(
     let first_request_body =
         serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
     let first_stream = match send_upstream(
-        &state.backend_client,
+        &state.http_client,
         &upstream_url,
         first_request_body,
         &tracing_ids,
@@ -204,16 +204,12 @@ pub async fn run_chat_completion(
             // Peek the first SSE event before committing the replay nonce or
             // returning HTTP 200 so immediate HTTP-200 queue-full rejections
             // stay retryable with the same encrypted v4 envelope.
-            let wait = crate::proxy::FirstEvent::for_peek_ms(
-                state.config.stream_error_peek_ms,
-                stream_end_transform.is_some(),
-            );
+            let wait = crate::proxy::first_event_peek(stream_end_transform.is_some());
             crate::proxy::peek_first_sse_stream(
                 resp,
                 &upstream_url,
                 wait,
                 state.config.map_queue_full_to_429,
-                None,
                 Some(&tracing_ids),
                 replay_enc.as_ref(),
             )
@@ -233,7 +229,6 @@ pub async fn run_chat_completion(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     let http_client = state.http_client.clone();
-    let backend_client = state.backend_client.clone();
     let signing = crate::encryption::receipt_signer(&state.signing, replay_enc.as_ref());
     let cache = state.cache.clone();
     let model_name = state.config.model_name.clone();
@@ -269,7 +264,6 @@ pub async fn run_chat_completion(
         let outcome = drive_loop(
             LoopCtx {
                 client: &http_client,
-                backend_client: &backend_client,
                 upstream_url: &upstream_url,
                 request_json: &mut request_json,
                 tx: &tx,
@@ -454,8 +448,6 @@ pub(crate) fn rewrite_tool_for_upstream(request_json: &mut Value) {
 
 struct LoopCtx<'a> {
     client: &'a reqwest::Client,
-    /// Client for the inference backend (carries the backend bearer, if any).
-    backend_client: &'a reqwest::Client,
     upstream_url: &'a str,
     request_json: &'a mut Value,
     tx: &'a tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
@@ -628,7 +620,7 @@ async fn drive_loop(
                 let body = serde_json::to_vec(ctx.request_json)
                     .map_err(|e| AppError::Internal(e.into()))?;
                 let send_outcome = tokio::select! {
-                    r = send_upstream(ctx.backend_client, ctx.upstream_url, body, ctx.tracing_ids) => Some(r),
+                    r = send_upstream(ctx.client, ctx.upstream_url, body, ctx.tracing_ids) => Some(r),
                     _ = ctx.tx.closed() => None,
                 };
                 let Some(send_outcome) = send_outcome else {

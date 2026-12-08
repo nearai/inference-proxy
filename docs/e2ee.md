@@ -15,8 +15,8 @@ encryption.
 ### Request envelope and headers
 
 Send `X-Signing-Algo` (`ecdsa` or `ed25519`), `X-Client-Pub-Key`, and
-`X-Encryption-Version: 4` (with `X-Model-Pub-Key` required on gateway routes and
-optional on direct proxy calls). Sending `X-Encryption-Version: 4` without
+`X-Encryption-Version: 4`. The proxy does not read `X-Model-Pub-Key`; a router in
+front of it may require it. Sending `X-Encryption-Version: 4` without
 `X-Signing-Algo` and `X-Client-Pub-Key` is rejected with `400 Bad Request`.
 
 The outer JSON body is restricted to a strict allowlist; unknown or extra
@@ -24,7 +24,7 @@ top-level keys are rejected with `400 Bad Request`:
 
 | Endpoints | Allowed outer keys |
 | --- | --- |
-| `/v1/chat/completions`, `/v1/completions` (direct proxy only) | `model` (required string), `encrypted_request` (required hex string), `stream` (optional boolean, default `false`) |
+| `/v1/chat/completions`, `/v1/completions` | `model` (required string), `encrypted_request` (required hex string), `stream` (optional boolean, default `false`) |
 | `/v1/embeddings`, `/v1/rerank`, `/v1/score`, `/v1/images/generations` | `model` (required string), `encrypted_request` (required hex string) |
 
 Multipart uploads (`/v1/images/edits`, `/v1/audio/transcriptions`) are rejected
@@ -293,7 +293,7 @@ uploads are supported. This includes every V3 media upload and V1/V2 uploads
 with `X-Encrypt-All-Fields: true`.
 
 Rerank results are sorted by relevance inside the model proxy before scores are
-encrypted. Gateways preserve that ordering.
+encrypted.
 
 Optional request fields may be omitted or `null`. Text fields may be empty
 strings; non-empty protected text must authenticate and decrypt before inference.
@@ -317,7 +317,8 @@ fixed message and safe status/type information.
 V1/v2 select the extended field policy with `X-Encrypt-All-Fields`; non-empty
 protected strings must decrypt successfully. Without that flag, legacy
 extended fields keep their existing behavior.
-V3 requires support in the model proxy and any gateway on the request path.
+V3 requires support in the model proxy and in anything else on the request path
+that reads these headers or fields.
 Clients must not downgrade to an older protocol version on failure.
 
 For v1-v3, a replay with the original reply key can still be processed; its

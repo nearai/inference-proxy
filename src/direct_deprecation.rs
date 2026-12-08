@@ -4,8 +4,8 @@
 //! `*.completions.near.ai` domain is direct access. Its response carries
 //! `Deprecation` (RFC 9745), `Sunset` (RFC 8594) and a `Link` to the
 //! migration guide. Nothing else gets them: callers with a config `TOKEN`, a
-//! gateway lane (`NON_TEE_DEPLOYMENT`), and OHTTP inner requests, which reach
-//! this router over loopback and so carry no model domain.
+//! deployment outside a TEE (`NON_TEE_DEPLOYMENT`), and OHTTP inner requests,
+//! which reach this router over loopback and so carry no model domain.
 //!
 //! Only headers are added. The body, and so the signed response hash, is
 //! unchanged.
@@ -38,7 +38,7 @@ const SUNSET_HEADER: HeaderName = HeaderName::from_static("sunset");
 #[derive(Clone, Default)]
 struct DirectAccess(Arc<AtomicBool>);
 
-/// A Cloud API key on a model domain, outside a gateway lane.
+/// A Cloud API key on a model domain, on a deployment inside a TEE.
 pub fn is_direct_access(source: &RequestSource, non_tee_deployment: bool) -> bool {
     !non_tee_deployment
         && source.auth_path == AuthPath::CloudApiKey

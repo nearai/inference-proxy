@@ -13,7 +13,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use vllm_proxy_rs::*;
 
 struct TestAppOptions {
-    stream_commit_ms: u64,
     rate_per_second: u64,
     rate_burst: u32,
     dstack_socket_path: String,
@@ -48,7 +47,6 @@ struct TestAppOptions {
 impl Default for TestAppOptions {
     fn default() -> Self {
         Self {
-            stream_commit_ms: 0,
             rate_per_second: 100,
             rate_burst: 200,
             dstack_socket_path: "/var/run/dstack.sock".to_string(),
@@ -178,7 +176,6 @@ fn build_test_app_inner_with_pool(
     };
 
     let config = config::Config {
-        model_list: None,
         replica_state: None,
         model_name: "test-model".to_string(),
         tokens: vec!["test-token".to_string()],
@@ -231,8 +228,6 @@ fn build_test_app_inner_with_pool(
             .cloud_api_url
             .as_ref()
             .map(|_| "test-usage-token".to_string()),
-        usage_report: Default::default(),
-        usage_report_transport: Default::default(),
         compose_manager_url: None,
         tls_cert_path: None,
         timeout_secs: 30,
@@ -261,8 +256,6 @@ fn build_test_app_inner_with_pool(
         ohttp_max_response_size: 32 * 1024 * 1024,
         listen_port: options.listen_port,
         listen_addr: "127.0.0.1".to_string(),
-        backend_token: None,
-        backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
         ephemeral_model_keys: None,
@@ -272,41 +265,13 @@ fn build_test_app_inner_with_pool(
             .priority_size_tiers
             .as_deref()
             .map(|raw| priority::SizeTiers::parse(raw).unwrap()),
-        stream_error_peek_ms: 0,
-        stream_commit_ms: options.stream_commit_ms,
-        first_token_deadline_ms: 0,
-        first_token_deadline_per_1k_tokens_ms: 0,
-        first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),
-        models_document_url: None,
-        capacity_requests_per_minute: 0,
-        discount_to_user: None,
         backend_lora: options.backend_lora.clone(),
         strict_request_model: options.strict_request_model,
         request_guard: Default::default(),
-        reasoning_off_effort: "none".to_string(),
         allowed_org_ids: Vec::new(),
-        sse_keepalive_secs: 0,
-        admission_max_inflight: 0,
-        admission_tier_borrowing: false,
-        admission_long_max_inflight_per_host: 0,
-        admission_long_reserved_inflight: 0,
-        admission_start_inflight: 0,
-        admission_ramp_step: 8,
-        admission_ramp_interval_secs: 1800,
-        admission_ttft_p95_max_ms: 30_000,
-        admission_backpressure_secs: 10,
-        admission_queue_saturated_at: 1,
-        admission_retry_after_secs: 2,
         backend_connect_failover: false,
-        affinity_hold_at_limit: false,
         backend_max_inflight: options.backend_max_inflight,
-        backend_probe_urls: Vec::new(),
-        backend_long_context_urls: Vec::new(),
-        backend_long_context_probe_urls: Vec::new(),
-        long_context_above_tokens: 0,
-        backend_tier_strict: false,
-        backend_probe_interval_secs: 2,
         dstack_socket_path: options.dstack_socket_path,
         gpu_evidence_delegate_url: None,
         gpu_evidence_delegate_timeout_secs: 30,
@@ -351,29 +316,20 @@ fn build_test_app_inner_with_pool(
         ),
     );
 
-    let admission = Arc::new(vllm_proxy_rs::admission::AdmissionController::new(
-        config.admission(),
-        backend_pool.len(),
-        Arc::new(vllm_proxy_rs::engine_load::EngineLoad::disabled()),
-    ));
     let state = AppState {
         ephemeral_signer: None,
-        models: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
-        usage_report_delivery: Default::default(),
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(chat_cache),
         attestation_cache: Arc::new(vllm_proxy_rs::attestation::AttestationCache::new(300)),
-        http_client: http_client.clone(),
-        backend_client: http_client,
+        http_client,
         metrics_handle,
         tls_cert_fingerprint: Arc::new(
             vllm_proxy_rs::attestation::TlsCertTracker::new(None).expect("tracker for None path"),
         ),
         backend_pool: backend_pool.clone(),
-        admission,
         ohttp_gateway: options.ohttp.then(|| {
             Arc::new(vllm_proxy_rs::ohttp_gateway::OhttpGateway::new(&ed25519_key).unwrap())
         }),
@@ -920,10 +876,10 @@ async fn test_backend_max_inflight_refuses_when_every_backend_is_full() {
             ..Default::default()
         },
     );
-    // The bound counts completions placed under it (`lane_conns`).
+    // The bound counts completions placed under it (`completion_conns`).
     let full = |index: usize, conns| {
         pool.backends()[index]
-            .lane_conns
+            .completion_conns
             .store(conns, std::sync::atomic::Ordering::Relaxed)
     };
 
@@ -2637,8 +2593,7 @@ async fn test_json_schema_response_format_is_repaired_before_dispatch() {
 
     let mock_server = MockServer::start().await;
 
-    // Not gateway-specific: a nameless `json_schema` is a pydantic 400 on
-    // SGLang whichever lane sent it, so the CVM proxy repairs it too.
+    // A nameless `json_schema` is a pydantic 400 on SGLang.
     let expected_backend_body = serde_json::json!({
         "messages": [{"role": "user", "content": "one word"}],
         "response_format": {
@@ -4801,7 +4756,6 @@ fn build_test_app_with_cloud_api_retries(
     let base = mock_url.trim_end_matches('/');
 
     let config = config::Config {
-        model_list: None,
         replica_state: None,
         model_name: "test-model".to_string(),
         tokens: vec!["test-token".to_string()],
@@ -4844,8 +4798,6 @@ fn build_test_app_with_cloud_api_retries(
         // Usage is reported via the service-token /v1/internal/usage path only;
         // configure the token so usage-reporting tests exercise the real path.
         cloud_api_usage_token: Some("test-usage-token".to_string()),
-        usage_report: Default::default(),
-        usage_report_transport: Default::default(),
         compose_manager_url: None,
         dev_mode: true,
         gpu_no_hw_mode: true,
@@ -4880,49 +4832,19 @@ fn build_test_app_with_cloud_api_retries(
         ohttp_max_response_size: 32 * 1024 * 1024,
         listen_port: 8000,
         listen_addr: "127.0.0.1".to_string(),
-        backend_token: None,
-        backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
         ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
-        first_token_deadline_ms: 0,
-        first_token_deadline_per_1k_tokens_ms: 0,
-        first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),
-        models_document_url: None,
-        capacity_requests_per_minute: 0,
-        discount_to_user: None,
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
-        reasoning_off_effort: "none".to_string(),
         allowed_org_ids: Vec::new(),
-        sse_keepalive_secs: 0,
-        admission_max_inflight: 0,
-        admission_tier_borrowing: false,
-        admission_long_max_inflight_per_host: 0,
-        admission_long_reserved_inflight: 0,
-        admission_start_inflight: 0,
-        admission_ramp_step: 8,
-        admission_ramp_interval_secs: 1800,
-        admission_ttft_p95_max_ms: 30_000,
-        admission_backpressure_secs: 10,
-        admission_queue_saturated_at: 1,
-        admission_retry_after_secs: 2,
         backend_connect_failover: false,
-        affinity_hold_at_limit: false,
         backend_max_inflight: None,
-        backend_probe_urls: Vec::new(),
-        backend_long_context_urls: Vec::new(),
-        backend_long_context_probe_urls: Vec::new(),
-        long_context_above_tokens: 0,
-        backend_tier_strict: false,
-        backend_probe_interval_secs: 2,
         dstack_socket_path: "/var/run/dstack.sock".to_string(),
         gpu_evidence_delegate_url: None,
         gpu_evidence_delegate_timeout_secs: 30,
@@ -4960,16 +4882,13 @@ fn build_test_app_with_cloud_api_retries(
 
     let state = AppState {
         ephemeral_signer: None,
-        models: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
-        usage_report_delivery: Default::default(),
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(chat_cache),
         attestation_cache: Arc::new(vllm_proxy_rs::attestation::AttestationCache::new(300)),
-        http_client: http_client.clone(),
-        backend_client: http_client,
+        http_client,
         metrics_handle,
         tls_cert_fingerprint: Arc::new(
             vllm_proxy_rs::attestation::TlsCertTracker::new(None).expect("tracker for None path"),
@@ -4981,7 +4900,6 @@ fn build_test_app_with_cloud_api_retries(
         backend_affinity: Arc::new(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
-        admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
         e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
@@ -8125,7 +8043,6 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
     ];
 
     let config = config::Config {
-        model_list: None,
         replica_state: None,
         model_name: "test-model".to_string(),
         tokens: vec!["test-token".to_string()],
@@ -8172,8 +8089,6 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,
         cloud_api_usage_token: None,
-        usage_report: Default::default(),
-        usage_report_transport: Default::default(),
         compose_manager_url: None,
         tls_cert_path: None,
         timeout_secs: 30,
@@ -8202,49 +8117,19 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
         ohttp_max_response_size: 32 * 1024 * 1024,
         listen_port: 0, // not used in oneshot tests
         listen_addr: "127.0.0.1".to_string(),
-        backend_token: None,
-        backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
         ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
-        first_token_deadline_ms: 0,
-        first_token_deadline_per_1k_tokens_ms: 0,
-        first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),
-        models_document_url: None,
-        capacity_requests_per_minute: 0,
-        discount_to_user: None,
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
-        reasoning_off_effort: "none".to_string(),
         allowed_org_ids: Vec::new(),
-        sse_keepalive_secs: 0,
-        admission_max_inflight: 0,
-        admission_tier_borrowing: false,
-        admission_long_max_inflight_per_host: 0,
-        admission_long_reserved_inflight: 0,
-        admission_start_inflight: 0,
-        admission_ramp_step: 8,
-        admission_ramp_interval_secs: 1800,
-        admission_ttft_p95_max_ms: 30_000,
-        admission_backpressure_secs: 10,
-        admission_queue_saturated_at: 1,
-        admission_retry_after_secs: 2,
         backend_connect_failover: false,
-        affinity_hold_at_limit: false,
         backend_max_inflight: None,
-        backend_probe_urls: Vec::new(),
-        backend_long_context_urls: Vec::new(),
-        backend_long_context_probe_urls: Vec::new(),
-        long_context_above_tokens: 0,
-        backend_tier_strict: false,
-        backend_probe_interval_secs: 2,
         dstack_socket_path: "/var/run/dstack.sock".to_string(),
         gpu_evidence_delegate_url: None,
         gpu_evidence_delegate_timeout_secs: 30,
@@ -8279,16 +8164,13 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
 
     let state = AppState {
         ephemeral_signer: None,
-        models: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
-        usage_report_delivery: Default::default(),
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(chat_cache),
         attestation_cache: Arc::new(attestation::AttestationCache::new(300)),
-        http_client: http_client.clone(),
-        backend_client: http_client,
+        http_client,
         metrics_handle,
         tls_cert_fingerprint: Arc::new(
             vllm_proxy_rs::attestation::TlsCertTracker::new(None).expect("tracker for None path"),
@@ -8300,7 +8182,6 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
         backend_affinity: Arc::new(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
-        admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
         e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
@@ -8694,7 +8575,6 @@ async fn start_ohttp_server_with_options(
     let port = listener.local_addr().unwrap().port();
 
     let config = config::Config {
-        model_list: None,
         replica_state: None,
         model_name: "test-model".to_string(),
         tokens: vec!["test-token".to_string()],
@@ -8741,8 +8621,6 @@ async fn start_ohttp_server_with_options(
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,
         cloud_api_usage_token: cloud_api_url.map(|_| "test-usage-token".to_string()),
-        usage_report: Default::default(),
-        usage_report_transport: Default::default(),
         compose_manager_url: None,
         tls_cert_path: None,
         timeout_secs: 30,
@@ -8771,49 +8649,19 @@ async fn start_ohttp_server_with_options(
         ohttp_max_response_size: 32 * 1024 * 1024,
         listen_port: port,
         listen_addr: "127.0.0.1".to_string(),
-        backend_token: None,
-        backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
         ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
-        first_token_deadline_ms: 0,
-        first_token_deadline_per_1k_tokens_ms: 0,
-        first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),
-        models_document_url: None,
-        capacity_requests_per_minute: 0,
-        discount_to_user: None,
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
-        reasoning_off_effort: "none".to_string(),
         allowed_org_ids: Vec::new(),
-        sse_keepalive_secs: 0,
-        admission_max_inflight: 0,
-        admission_tier_borrowing: false,
-        admission_long_max_inflight_per_host: 0,
-        admission_long_reserved_inflight: 0,
-        admission_start_inflight: 0,
-        admission_ramp_step: 8,
-        admission_ramp_interval_secs: 1800,
-        admission_ttft_p95_max_ms: 30_000,
-        admission_backpressure_secs: 10,
-        admission_queue_saturated_at: 1,
-        admission_retry_after_secs: 2,
         backend_connect_failover: false,
-        affinity_hold_at_limit: false,
         backend_max_inflight: None,
-        backend_probe_urls: Vec::new(),
-        backend_long_context_urls: Vec::new(),
-        backend_long_context_probe_urls: Vec::new(),
-        long_context_above_tokens: 0,
-        backend_tier_strict: false,
-        backend_probe_interval_secs: 2,
         dstack_socket_path: "/var/run/dstack.sock".to_string(),
         gpu_evidence_delegate_url: None,
         gpu_evidence_delegate_timeout_secs: 30,
@@ -8839,16 +8687,13 @@ async fn start_ohttp_server_with_options(
 
     let state = AppState {
         ephemeral_signer: None,
-        models: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
-        usage_report_delivery: Default::default(),
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(cache::ChatCache::new("test-model", 1200)),
         attestation_cache: Arc::new(attestation::AttestationCache::new(300)),
         http_client: reqwest::Client::new(),
-        backend_client: reqwest::Client::new(),
         metrics_handle,
         tls_cert_fingerprint: Arc::new(
             vllm_proxy_rs::attestation::TlsCertTracker::new(None).expect("tracker for None path"),
@@ -8860,7 +8705,6 @@ async fn start_ohttp_server_with_options(
         backend_affinity: Arc::new(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
-        admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
         e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
 
@@ -11956,13 +11800,7 @@ async fn test_e2ee_upstream_errors_are_redacted_in_http_and_sse() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/e2ee-v3.json")).unwrap();
     for vector in fixture["vectors"].as_array().unwrap() {
-        for (streaming, commit_ms, in_band) in [
-            (false, 0, false),
-            (true, 0, false),
-            (true, 1, false),
-            (false, 0, true),
-            (true, 0, true),
-        ] {
+        for (streaming, in_band) in [(false, false), (true, false), (false, true), (true, true)] {
             let upstream = MockServer::start().await;
             let error = serde_json::json!({"error":{"message":"backend private value","type":"private type","code":400}});
             let response = if in_band {
@@ -11971,12 +11809,7 @@ async fn test_e2ee_upstream_errors_are_redacted_in_http_and_sse() {
                     "text/event-stream",
                 )
             } else {
-                let response = ResponseTemplate::new(400).set_body_json(error);
-                if commit_ms > 0 {
-                    response.set_delay(Duration::from_millis(50))
-                } else {
-                    response
-                }
+                ResponseTemplate::new(400).set_body_json(error)
             };
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -11984,13 +11817,7 @@ async fn test_e2ee_upstream_errors_are_redacted_in_http_and_sse() {
                 .expect(1)
                 .mount(&upstream)
                 .await;
-            let app = build_test_app_inner(
-                &upstream.uri(),
-                TestAppOptions {
-                    stream_commit_ms: commit_ms,
-                    ..Default::default()
-                },
-            );
+            let app = build_test_app(&upstream.uri());
             let body = serde_json::json!({"model":"test-model","messages":[{"role":"user","content":vector["ciphertext"]}],"stream":streaming});
             let response = app
                 .oneshot(
@@ -12014,15 +11841,15 @@ async fn test_e2ee_upstream_errors_are_redacted_in_http_and_sse() {
             let text = String::from_utf8(bytes.to_vec()).unwrap();
             assert!(
                 !text.contains("private"),
-                "stream={streaming}, commit={commit_ms}, in_band={in_band}"
+                "stream={streaming}, in_band={in_band}"
             );
             assert!(
                 text.contains("Upstream request failed"),
-                "stream={streaming}, commit={commit_ms}, in_band={in_band}: {status} {text}"
+                "stream={streaming}, in_band={in_band}: {status} {text}"
             );
             assert_eq!(
                 status,
-                if streaming && (in_band || commit_ms > 0) {
+                if streaming && in_band {
                     StatusCode::OK
                 } else {
                     StatusCode::BAD_REQUEST

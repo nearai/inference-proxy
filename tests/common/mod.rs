@@ -8,7 +8,6 @@ use vllm_proxy_rs::*;
 pub(crate) struct TestAppOptions {
     pub(crate) cloud_api_url: Option<String>,
     pub(crate) dstack_socket_path: Option<String>,
-    pub(crate) backend_token: Option<String>,
     pub(crate) images_edits_url_override: Option<String>,
     pub(crate) transcriptions_url_override: Option<String>,
     pub(crate) rerank_url_override: Option<String>,
@@ -18,7 +17,6 @@ pub(crate) struct TestAppOptions {
     pub(crate) attestation_cache: Option<Arc<vllm_proxy_rs::attestation::AttestationCache>>,
     pub(crate) web_context_search_url: Option<String>,
     pub(crate) web_context_search_api_key: Option<String>,
-    pub(crate) first_token_deadline_ms: Option<u64>,
 }
 
 pub(crate) fn test_signing_pair() -> signing::SigningPair {
@@ -40,7 +38,6 @@ pub(crate) fn test_signing_pair() -> signing::SigningPair {
 pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::Router {
     let base = mock_url.trim_end_matches('/');
     let config = config::Config {
-        model_list: None,
         replica_state: None,
         model_name: "test-model".to_string(),
         tokens: vec!["test-token".to_string()],
@@ -85,8 +82,6 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         cloud_api_auth_initial_backoff_ms: 0,
         cloud_api_auth_timeout_secs: 5,
         cloud_api_usage_token: Some("test-usage-token".to_string()),
-        usage_report: Default::default(),
-        usage_report_transport: Default::default(),
         compose_manager_url: None,
         tls_cert_path: None,
         timeout_secs: 30,
@@ -115,49 +110,19 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         ohttp_max_response_size: 32 * 1024 * 1024,
         listen_port: 8000,
         listen_addr: "127.0.0.1".to_string(),
-        backend_token: options.backend_token,
-        backend_priority: None,
         backend_health_path: "/health".to_string(),
         non_tee_deployment: false,
         ephemeral_model_keys: None,
         map_queue_full_to_429: false,
         priority_lower_first: false,
         priority_size_tiers: None,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
-        first_token_deadline_ms: options.first_token_deadline_ms.unwrap_or(0),
-        first_token_deadline_per_1k_tokens_ms: 0,
-        first_token_deadline_max_ms: 0,
         rejected_content_part_types: Vec::new(),
-        models_document_url: None,
-        capacity_requests_per_minute: 0,
-        discount_to_user: None,
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
-        reasoning_off_effort: "none".to_string(),
         allowed_org_ids: Vec::new(),
-        sse_keepalive_secs: 0,
-        admission_max_inflight: 0,
-        admission_tier_borrowing: false,
-        admission_long_max_inflight_per_host: 0,
-        admission_long_reserved_inflight: 0,
-        admission_start_inflight: 0,
-        admission_ramp_step: 8,
-        admission_ramp_interval_secs: 1800,
-        admission_ttft_p95_max_ms: 30_000,
-        admission_backpressure_secs: 10,
-        admission_queue_saturated_at: 1,
-        admission_retry_after_secs: 2,
         backend_connect_failover: false,
-        affinity_hold_at_limit: false,
         backend_max_inflight: None,
-        backend_probe_urls: Vec::new(),
-        backend_long_context_urls: Vec::new(),
-        backend_long_context_probe_urls: Vec::new(),
-        long_context_above_tokens: 0,
-        backend_tier_strict: false,
-        backend_probe_interval_secs: 2,
         dstack_socket_path: options
             .dstack_socket_path
             .unwrap_or_else(|| "/var/run/dstack.sock".to_string()),
@@ -176,29 +141,14 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         .build_recorder()
         .handle();
     let http_client = reqwest::Client::new();
-    let backend_client = if let Some(token) = &config.backend_token {
-        let mut headers = reqwest::header::HeaderMap::new();
-        let mut authorization =
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
-        authorization.set_sensitive(true);
-        headers.insert(reqwest::header::AUTHORIZATION, authorization);
-        reqwest::Client::builder()
-            .default_headers(headers)
-            .build()
-            .unwrap()
-    } else {
-        http_client.clone()
-    };
     let backend_pool = Arc::new(vllm_proxy_rs::backend_pool::BackendPool::new(vec![
         mock_url.to_string(),
     ]));
 
     let state = AppState {
         ephemeral_signer: options.ephemeral_signer,
-        models: None,
         api_key_cache: Default::default(),
         rerank_limiter: options.rerank_limiter.unwrap_or_default(),
-        usage_report_delivery: Default::default(),
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(chat_cache),
@@ -206,7 +156,6 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
             .attestation_cache
             .unwrap_or_else(|| Arc::new(vllm_proxy_rs::attestation::AttestationCache::new(300))),
         http_client,
-        backend_client,
         metrics_handle,
         tls_cert_fingerprint: Arc::new(
             vllm_proxy_rs::attestation::TlsCertTracker::new(None).expect("tracker for None path"),
@@ -218,7 +167,6 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         backend_affinity: Arc::new(
             vllm_proxy_rs::backend_affinity::BackendConversationAffinity::new(false, 1, 8, 1_200),
         ),
-        admission: Arc::new(vllm_proxy_rs::admission::AdmissionController::disabled()),
         e2ee_replay_cache: Arc::new(vllm_proxy_rs::encryption::E2eeReplayCache::new()),
     };
     let rate_limiter = rate_limit::build_rate_limiter(100, 200);

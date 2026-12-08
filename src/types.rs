@@ -29,7 +29,8 @@ pub struct AttestationReport {
     pub signing_address: String,
     pub signing_algo: String,
     pub signing_public_key: String,
-    /// Only present for an explicit mode. Verifiers must authenticate it in the quote.
+    /// Metadata corresponding to an explicitly requested key mode.
+    /// The quote binds the signing identity, not this mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_mode: Option<ModelKeyMode>,
     pub request_nonce: String,

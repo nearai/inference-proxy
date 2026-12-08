@@ -46,7 +46,7 @@ pub async fn classify(
     let request_body = read_body_with_limit(body, state.config.max_request_size).await?;
     let mut request_json = proxy::parse_json_object(&request_body)?;
     if auth.cloud_api_key.is_some() {
-        crate::model_list::guard_request_body(&request_json, Some(&state.config.model_name))?;
+        crate::model_guard::guard_request_body(&request_json, Some(&state.config.model_name))?;
     }
     // The signature binds the body the client sent.
     let request_sha256 = hex::encode(Sha256::digest(&request_body));
@@ -71,7 +71,7 @@ pub async fn classify(
     let (backend_url, backend_guard) = state.backend_pool.select_url(&path_with_query);
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
-    let mut request = state.backend_client.post(&backend_url);
+    let mut request = state.http_client.post(&backend_url);
     for (name, value) in &headers {
         if FORWARDED_REQUEST_HEADERS.contains(&name.as_str()) {
             request = request.header(name, value);
@@ -131,8 +131,6 @@ pub async fn classify(
             cache: state.cache.clone(),
             id_prefix: "privacy".to_string(),
             model_name: state.config.model_name.clone(),
-            model_label: None,
-            model_request: None,
             usage_reporter: make_usage_reporter(&auth, &state),
             usage_type: UsageType::PrivacyClassify,
             request_hash: None,
@@ -142,16 +140,11 @@ pub async fn classify(
             replay_enc: None,
             backend_guard: Some(backend_guard),
             stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
-            sse_keepalive_secs: 0,
             map_queue_full_to_429: false,
-            stream_error_peek_ms: 0,
-            stream_commit_ms: 0,
             response_shape: ResponseShape::ChatCompletion,
             tracing_ids: Some(tracing_ids),
             upstream_data_parallel_rank: None,
-            admission: None,
             connect_failover: None,
-            first_token_deadline: None,
         };
         proxy::sign_and_cache_json_response(
             &response_bytes,

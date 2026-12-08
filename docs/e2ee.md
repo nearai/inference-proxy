@@ -15,8 +15,8 @@ encryption.
 ### Request envelope and headers
 
 Send `X-Signing-Algo` (`ecdsa` or `ed25519`), `X-Client-Pub-Key`, and
-`X-Encryption-Version: 4` (with `X-Model-Pub-Key` required on gateway routes and
-optional on direct proxy calls). Sending `X-Encryption-Version: 4` without
+`X-Encryption-Version: 4`. The proxy does not read `X-Model-Pub-Key`; a router in
+front of it may require it. Sending `X-Encryption-Version: 4` without
 `X-Signing-Algo` and `X-Client-Pub-Key` is rejected with `400 Bad Request`.
 
 The outer JSON body is restricted to a strict allowlist; unknown or extra
@@ -24,7 +24,7 @@ top-level keys are rejected with `400 Bad Request`:
 
 | Endpoints | Allowed outer keys |
 | --- | --- |
-| `/v1/chat/completions`, `/v1/completions` (direct proxy only) | `model` (required string), `encrypted_request` (required hex string), `stream` (optional boolean, default `false`) |
+| `/v1/chat/completions`, `/v1/completions` | `model` (required string), `encrypted_request` (required hex string), `stream` (optional boolean, default `false`) |
 | `/v1/embeddings`, `/v1/rerank`, `/v1/score`, `/v1/images/generations` | `model` (required string), `encrypted_request` (required hex string) |
 
 Multipart uploads (`/v1/images/edits`, `/v1/audio/transcriptions`) are rejected
@@ -249,7 +249,7 @@ multipart media and all-field encryption are refused until encrypted media
 uploads are supported.
 
 Rerank results are sorted by relevance inside the model proxy before scores are
-encrypted. Gateways preserve that ordering.
+encrypted.
 
 Optional request fields may be omitted or `null`. Text fields may be empty
 strings; non-empty protected text must authenticate and decrypt before inference.
@@ -272,7 +272,8 @@ fixed message and safe status/type information.
 
 Field encryption requires an explicit `X-Encryption-Version: 3`. Requests that
 select an earlier version or omit the version while requesting field encryption
-receive HTTP 400. Requests without field encryption can omit the version.
+receive HTTP 400. Plaintext requests can omit the version. Clients must not
+retry with an older protocol version after an encryption failure.
 
 For v3, a replay with the original reply key can still be processed; its
 response is encrypted to that key. Replay prevention and authentication of

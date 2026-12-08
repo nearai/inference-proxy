@@ -14,29 +14,26 @@ use crate::proxy::{self, make_usage_reporter, ProxyOpts, ResponseShape, UsageRep
 use crate::routes::chat::read_body_with_limit;
 use crate::{AppState, TracingIds};
 
-struct PassthroughTarget<'a> {
-    client: &'a reqwest::Client,
+struct PassthroughTarget {
     url: String,
     backend_guard: Option<BackendGuard>,
 }
 
 /// Resolve the transport boundary shared by passthrough routes. Configured
-/// overrides are outside the backend pool and must not receive its bearer.
-fn passthrough_target<'a>(
-    state: &'a AppState,
+/// overrides are outside the backend pool.
+fn passthrough_target(
+    state: &AppState,
     override_url: Option<&str>,
     pool_path: &str,
-) -> PassthroughTarget<'a> {
+) -> PassthroughTarget {
     match override_url {
         Some(url) => PassthroughTarget {
-            client: &state.http_client,
             url: url.to_string(),
             backend_guard: None,
         },
         None => {
             let (url, guard) = state.backend_pool.select_url(pool_path);
             PassthroughTarget {
-                client: &state.backend_client,
                 url,
                 backend_guard: Some(guard),
             }
@@ -55,7 +52,7 @@ pub async fn tokenize(
     let request_body = read_body_with_limit(body, state.config.max_request_size).await?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
     let mut request_json = proxy::parse_json_object(&request_body)?;
-    crate::model_list::guard_passthrough_body(&state, &request_json)?;
+    crate::model_guard::guard_passthrough_body(&state, &request_json)?;
     guard_direct_model(&state, &request_json, auth.cloud_api_key.is_some())?;
     // The same rules as the chat and completions routes, and media inlining
     // (`forward_body.rs`): the engine builds a chat or completion request
@@ -75,7 +72,7 @@ pub async fn tokenize(
 
     let (url, _guard) = state.backend_pool.select_url("/tokenize");
     proxy::proxy_simple(
-        &state.backend_client,
+        &state.http_client,
         &url,
         reqwest::Method::POST,
         Some(&forward_body),
@@ -250,9 +247,9 @@ pub async fn images_edits(
         .map_err(|e| AppError::BadRequest(format!("Invalid multipart: {e}")))?
     {
         let name = field.name().unwrap_or("").to_string();
-        crate::model_list::guard_form_field_name(
+        crate::model_guard::guard_form_field_name(
             super::ROUTE_IMAGES_EDITS,
-            &crate::model_list::IMAGE_EDIT_FORM_FIELDS,
+            &crate::model_guard::IMAGE_EDIT_FORM_FIELDS,
             &name,
         )?;
         let file_name = field.file_name().map(|s| s.to_string());
@@ -281,7 +278,7 @@ pub async fn images_edits(
             )?;
             let data =
                 read_field_chunks(&mut field, &mut total_size, max_size, &mut hasher).await?;
-            crate::model_list::guard_form_field(&state, &name, &data)?;
+            crate::model_guard::guard_form_field(&state, &name, &data)?;
             guard_direct_form_model(&state, &name, &data, auth.cloud_api_key.is_some())?;
             if crate::request_guard::IMAGE_BOUNDED_FIELDS.contains(&name.as_str()) {
                 state
@@ -318,8 +315,6 @@ pub async fn images_edits(
         cache: state.cache.clone(),
         id_prefix: "img".to_string(),
         model_name: state.config.model_name.clone(),
-        model_label: None,
-        model_request: None,
         usage_reporter: make_usage_reporter(&auth, &state),
         usage_type: UsageType::ImageGeneration,
         request_hash: None,
@@ -329,19 +324,15 @@ pub async fn images_edits(
         replay_enc: None,
         backend_guard: target.backend_guard,
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
-        sse_keepalive_secs: 0,
         map_queue_full_to_429: false,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
         response_shape: ResponseShape::ChatCompletion,
         tracing_ids: Some(tracing_ids),
         upstream_data_parallel_rank: None,
-        admission: None,
         connect_failover: None,
-        first_token_deadline: None,
     };
 
-    proxy::proxy_multipart_request(target.client, &target.url, form, &request_sha256, opts).await
+    proxy::proxy_multipart_request(&state.http_client, &target.url, form, &request_sha256, opts)
+        .await
 }
 
 /// POST /v1/audio/transcriptions — multipart proxy with signing.
@@ -376,9 +367,9 @@ pub async fn audio_transcriptions(
         .map_err(|e| AppError::BadRequest(format!("Invalid multipart: {e}")))?
     {
         let name = field.name().unwrap_or("").to_string();
-        crate::model_list::guard_form_field_name(
+        crate::model_guard::guard_form_field_name(
             super::ROUTE_AUDIO_TRANSCRIPTIONS,
-            &crate::model_list::AUDIO_TRANSCRIPTION_FORM_FIELDS,
+            &crate::model_guard::AUDIO_TRANSCRIPTION_FORM_FIELDS,
             &name,
         )?;
         let file_name = field.file_name().map(|s| s.to_string());
@@ -407,7 +398,7 @@ pub async fn audio_transcriptions(
             )?;
             let data =
                 read_field_chunks(&mut field, &mut total_size, max_size, &mut hasher).await?;
-            crate::model_list::guard_form_field(&state, &name, &data)?;
+            crate::model_guard::guard_form_field(&state, &name, &data)?;
             guard_direct_form_model(&state, &name, &data, auth.cloud_api_key.is_some())?;
             // Engine-internal fields are dropped (`request_guard.rs`). The hash above still binds what was sent.
             if !state.config.request_guard.keep_form_field(&name, &data)? {
@@ -438,8 +429,6 @@ pub async fn audio_transcriptions(
         cache: state.cache.clone(),
         id_prefix: "trans".to_string(),
         model_name: state.config.model_name.clone(),
-        model_label: None,
-        model_request: None,
         usage_reporter: make_usage_reporter(&auth, &state),
         usage_type: UsageType::AudioTranscription,
         request_hash: None,
@@ -449,19 +438,15 @@ pub async fn audio_transcriptions(
         replay_enc: None,
         backend_guard: target.backend_guard,
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
-        sse_keepalive_secs: 0,
         map_queue_full_to_429: false,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
         response_shape: ResponseShape::ChatCompletion,
         tracing_ids: Some(tracing_ids),
         upstream_data_parallel_rank: None,
-        admission: None,
         connect_failover: None,
-        first_token_deadline: None,
     };
 
-    proxy::proxy_multipart_request(target.client, &target.url, form, &request_sha256, opts).await
+    proxy::proxy_multipart_request(&state.http_client, &target.url, form, &request_sha256, opts)
+        .await
 }
 
 /// `/v1/images/generations` forwards only the keys in `IMAGE_GENERATION_FIELDS`.
@@ -471,9 +456,9 @@ fn guard_image_generation_fields(
     request_json: &serde_json::Value,
 ) -> Result<(), AppError> {
     if matches!(endpoint, Endpoint::ImagesGenerations) && state.config.request_guard.enabled {
-        crate::model_list::guard_json_field_names(
+        crate::model_guard::guard_json_field_names(
             super::ROUTE_IMAGES_GENERATIONS,
-            &crate::model_list::IMAGE_GENERATION_FIELDS,
+            &crate::model_guard::IMAGE_GENERATION_FIELDS,
             request_json,
         )?;
         state.config.request_guard.check_image_body(request_json)?;
@@ -535,7 +520,7 @@ async fn json_passthrough_encrypted(
                     validate_v4_rerank_contract(endpoint, &request_json)?;
                     validate_v4_score_contract(endpoint, &request_json)?;
                 }
-                crate::model_list::guard_passthrough_body(&state, &request_json)?;
+                crate::model_guard::guard_passthrough_body(&state, &request_json)?;
                 guard_direct_model(&state, &request_json, direct_key)?;
                 validate_image_count(endpoint, &request_json)?;
                 validate_rerank_document_count(endpoint, &request_json)?;
@@ -546,7 +531,7 @@ async fn json_passthrough_encrypted(
                 )
                 .await?;
                 if with_lora {
-                    crate::model_list::apply_backend_lora(&state, &mut request_json);
+                    crate::model_guard::apply_backend_lora(&state, &mut request_json);
                 }
                 serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))
             }
@@ -579,7 +564,7 @@ async fn json_passthrough_encrypted(
             let mut request_json = proxy::parse_json_object(&request_body)?;
             validate_rerank_document_count(endpoint, &request_json)?;
             guard_image_generation_fields(&state, endpoint, &request_json)?;
-            crate::model_list::guard_passthrough_body(&state, &request_json)?;
+            crate::model_guard::guard_passthrough_body(&state, &request_json)?;
             guard_direct_model(&state, &request_json, direct_key)?;
             validate_image_count(endpoint, &request_json)?;
             // The field rules and media inlining (`forward_body.rs`). A changed
@@ -594,7 +579,7 @@ async fn json_passthrough_encrypted(
             if with_lora || changed {
                 let original_hash = hex::encode(sha2::Sha256::digest(&request_body));
                 if with_lora {
-                    crate::model_list::apply_backend_lora(&state, &mut request_json);
+                    crate::model_guard::apply_backend_lora(&state, &mut request_json);
                 }
                 let modified =
                     serde_json::to_vec(&request_json).map_err(|e| AppError::Internal(e.into()))?;
@@ -610,8 +595,6 @@ async fn json_passthrough_encrypted(
         cache: state.cache.clone(),
         id_prefix: id_prefix.to_string(),
         model_name: state.config.model_name.clone(),
-        model_label: None,
-        model_request: None,
         usage_reporter,
         usage_type,
         request_hash: original_request_hash,
@@ -621,19 +604,15 @@ async fn json_passthrough_encrypted(
         replay_enc: replay_enc.clone(),
         backend_guard: target.backend_guard,
         stream_idle_timeout_secs: state.config.stream_idle_timeout_secs,
-        sse_keepalive_secs: 0,
         map_queue_full_to_429: false,
-        stream_error_peek_ms: 0,
-        stream_commit_ms: 0,
         response_shape: ResponseShape::ChatCompletion,
         tracing_ids: Some(tracing_ids),
         upstream_data_parallel_rank: None,
-        admission: None,
         connect_failover: None,
-        first_token_deadline: None,
     };
 
-    let result = proxy::proxy_json_request(target.client, &target.url, forward_body, opts).await;
+    let result =
+        proxy::proxy_json_request(&state.http_client, &target.url, forward_body, opts).await;
     match result {
         Ok(resp) => Ok(resp),
         Err(err) => {
@@ -741,8 +720,8 @@ fn guard_direct_model(
     request: &serde_json::Value,
     direct_key: bool,
 ) -> Result<(), AppError> {
-    if direct_key && state.models.is_none() {
-        crate::model_list::guard_request_body(request, Some(&state.config.model_name))?;
+    if direct_key {
+        crate::model_guard::guard_request_body(request, Some(&state.config.model_name))?;
     }
     Ok(())
 }
@@ -753,11 +732,7 @@ fn guard_direct_form_model(
     value: &[u8],
     direct_key: bool,
 ) -> Result<(), AppError> {
-    if direct_key
-        && state.models.is_none()
-        && name == "model"
-        && value != state.config.model_name.as_bytes()
-    {
+    if direct_key && name == "model" && value != state.config.model_name.as_bytes() {
         return Err(AppError::ModelNotFound { model: None });
     }
     Ok(())

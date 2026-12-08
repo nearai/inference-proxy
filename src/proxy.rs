@@ -12,11 +12,6 @@ use crate::error::AppError;
 use crate::signing::SigningPair;
 use crate::{AppState, TracingIds};
 
-/// SSE comment line emitted by the optional stream keep-alive
-/// (`VLLM_PROXY_SSE_KEEPALIVE_SECS`). Per the SSE spec, lines starting with
-/// `:` are ignored by consumers.
-pub const SSE_KEEPALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
-
 #[cfg(test)]
 #[path = "proxy_upstream_error_tests.rs"]
 mod proxy_upstream_error_tests;
@@ -406,9 +401,7 @@ fn message_is_allowed_media_domain_error(message: &str) -> bool {
 #[derive(Clone)]
 pub struct UsageReporter {
     pub http_client: reqwest::Client,
-    /// cloud-api's base URL. Required over HTTP; the SQS transport does not
-    /// post to cloud-api and carries none.
-    pub cloud_api_url: Option<String>,
+    pub cloud_api_url: String,
     pub model_name: String,
     /// Shared infrastructure token for the service-token reporting path.
     /// Required: usage is reported only via `/v1/internal/usage`. cloud-api
@@ -419,20 +412,10 @@ pub struct UsageReporter {
     pub org_id: Option<String>,
     pub workspace_id: Option<String>,
     pub api_key_id: Option<String>,
-    /// The deployment's `discount_to_user` (`VLLM_PROXY_DISCOUNT_TO_USER`),
-    /// sent on every report so cloud-api bills the price the models document
-    /// publishes. `None` = list price, and the field is not sent.
-    pub discount_to_user: Option<f64>,
-    /// `model` label of the report metrics: `None` unless `model_name` is an
-    /// entry of a model list (`model_metrics.rs`).
-    pub model_label: crate::model_metrics::ModelLabel,
     /// Safe correlation context for logs and the Cloud API request. None of
     /// these values are emitted as metric labels.
     pub request_id: Option<String>,
     pub request_source: crate::auth::RequestSource,
-    /// The process's report delivery (`usage_report.rs`): the timeout, the
-    /// retries, the cap on reports in flight and the queue behind it.
-    pub delivery: Arc<crate::usage_report::UsageReportDelivery>,
 }
 
 impl UsageReporter {
@@ -445,15 +428,11 @@ impl UsageReporter {
         self.service_path_unavailable_reason().is_none()
     }
 
-    /// The usage token is what cloud-api's HTTP endpoint needs. The SQS
-    /// transport does not post to cloud-api and does not need it, so only the
-    /// HTTP transport checks it.
     fn service_path_unavailable_reason(&self) -> Option<UsageReportOutcome> {
-        if self.delivery.is_http()
-            && self
-                .cloud_api_usage_token
-                .as_deref()
-                .is_none_or(str::is_empty)
+        if self
+            .cloud_api_usage_token
+            .as_deref()
+            .is_none_or(str::is_empty)
         {
             Some(UsageReportOutcome::MissingUsageToken)
         } else if [&self.org_id, &self.workspace_id, &self.api_key_id]
@@ -470,11 +449,6 @@ impl UsageReporter {
 /// Terminal state of one direct-key usage-reporting flow. Values are bounded
 /// and intentionally exclude tenant or request identifiers, so they are safe
 /// as metric labels.
-///
-/// With retries (`usage_report.rs`) the HTTP and transport values are the
-/// outcome of the report's last attempt. `QueueFull` and `DeadlineExceeded`
-/// only occur with a cap on reports in flight or an overall deadline: the
-/// report was dropped before the billing API answered it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageReportOutcome {
     Accepted,
@@ -489,48 +463,9 @@ pub(crate) enum UsageReportOutcome {
     InvalidBody,
     MissingBillableUsage,
     MissingResponseId,
-    QueueFull,
-    DeadlineExceeded,
-    /// SQS transport only (`usage_report/sqs_sender.rs`): throttled, retried.
-    SqsThrottled,
-    /// SQS transport only: access denied or credentials refused. Final.
-    SqsDenied,
-    /// SQS transport only: invalid parameter, missing queue or an unusable
-    /// body. Final.
-    SqsInvalid,
-    /// SQS transport only: a 5xx answer, retried.
-    Sqs5xx,
-    /// SQS transport only: credentials could not be had or were refused
-    /// (endpoint failure, expired, skewed or unknown to the service), retried
-    /// with fresh credentials.
-    SqsCredentials,
-    /// SQS transport only: an answer that names no known error, retried.
-    SqsUnknown,
 }
 
 impl UsageReportOutcome {
-    /// Whether an attempt that ended like this is worth another. The SQS
-    /// sender's answers are decided here; HTTP keeps its own rule
-    /// (`http_sender::retry_reason`), because a 429 and an unbuildable request
-    /// are told apart by the status and error, which these labels do not carry.
-    /// An outcome not listed is final: a new one is not retried until it is.
-    pub(crate) fn is_retryable(self) -> bool {
-        matches!(
-            self,
-            Self::Timeout
-                | Self::ConnectError
-                | Self::TransportError
-                | Self::Http5xx
-                | Self::SqsThrottled
-                | Self::SqsCredentials
-                // A freshly issued session can be briefly denied: retried
-                // with fresh credentials, and final once the attempts run out.
-                | Self::SqsDenied
-                | Self::SqsUnknown
-                | Self::Sqs5xx
-        )
-    }
-
     pub(crate) fn as_label(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
@@ -545,14 +480,6 @@ impl UsageReportOutcome {
             Self::InvalidBody => "invalid_body",
             Self::MissingBillableUsage => "missing_billable_usage",
             Self::MissingResponseId => "missing_response_id",
-            Self::QueueFull => "queue_full",
-            Self::DeadlineExceeded => "deadline_exceeded",
-            Self::SqsThrottled => "sqs_throttled",
-            Self::SqsDenied => "sqs_denied",
-            Self::SqsInvalid => "sqs_invalid",
-            Self::Sqs5xx => "sqs_5xx",
-            Self::SqsCredentials => "sqs_credentials",
-            Self::SqsUnknown => "sqs_unknown",
         }
     }
 }
@@ -580,7 +507,7 @@ pub(crate) fn classify_usage_request_error(error: &reqwest::Error) -> UsageRepor
 }
 
 /// Count a report's final outcome, with the duration of the request that
-/// decided it when there was one (the last attempt, with retries).
+/// decided it when there was one.
 pub(crate) fn record_usage_report_outcome(
     reporter: &UsageReporter,
     outcome: UsageReportOutcome,
@@ -594,23 +521,10 @@ pub(crate) fn record_usage_report_outcome(
             reporter.request_source.ingress_route.as_label(),
         ),
     ];
-    match reporter.model_label {
-        None => metrics::counter!("inference_proxy_usage_reports_total", &labels),
-        Some(model) => metrics::counter!(
-            "inference_proxy_usage_reports_total",
-            crate::model_metrics::with_model(&labels, model)
-        ),
-    }
-    .increment(1);
+    metrics::counter!("inference_proxy_usage_reports_total", &labels).increment(1);
     if let Some(duration) = duration {
-        match reporter.model_label {
-            None => metrics::histogram!("inference_proxy_usage_report_duration_seconds", &labels),
-            Some(model) => metrics::histogram!(
-                "inference_proxy_usage_report_duration_seconds",
-                crate::model_metrics::with_model(&labels, model)
-            ),
-        }
-        .record(duration.as_secs_f64());
+        metrics::histogram!("inference_proxy_usage_report_duration_seconds", &labels)
+            .record(duration.as_secs_f64());
     }
 }
 
@@ -672,63 +586,21 @@ pub fn make_usage_reporter(
     auth: &crate::auth::RequireAuth,
     state: &AppState,
 ) -> Option<UsageReporter> {
-    usage_reporter(
-        auth,
-        state,
-        &state.config.model_name,
-        state.config.discount_to_user,
-        None,
-    )
-}
-
-/// `make_usage_reporter` for a chat/completions request: usage is billed
-/// under the id of the model the request was served as, at that model's
-/// discount (the process's single model, or the list entry the body selected).
-pub fn make_usage_reporter_for(
-    auth: &crate::auth::RequireAuth,
-    state: &AppState,
-    model: &crate::model_list::ModelView<'_>,
-) -> Option<UsageReporter> {
-    usage_reporter(auth, state, model.id, model.discount_to_user, model.label)
-}
-
-/// Whether a reporter may exist: over HTTP the report is posted to cloud-api,
-/// so there must be its URL. The SQS transport sends to the queue and needs none.
-fn may_report(cloud_api_url: Option<&str>, is_http: bool) -> bool {
-    cloud_api_url.is_some() || !is_http
-}
-
-pub(crate) fn usage_reporter(
-    auth: &crate::auth::RequireAuth,
-    state: &AppState,
-    model_name: &str,
-    discount_to_user: Option<f64>,
-    model_label: crate::model_metrics::ModelLabel,
-) -> Option<UsageReporter> {
     // Gate: a reporter exists only for direct sk- requests. The key value
     // itself is no longer stored — usage is attributed via the identity fields
     // below, not the sk-.
     auth.cloud_api_key.as_ref()?;
-    let cloud_api_url = state.config.cloud_api_url.clone();
-    if !may_report(
-        cloud_api_url.as_deref(),
-        state.usage_report_delivery.is_http(),
-    ) {
-        return None;
-    }
+    let cloud_api_url = state.config.cloud_api_url.clone()?;
     Some(UsageReporter {
         http_client: state.http_client.clone(),
         cloud_api_url,
-        model_name: model_name.to_string(),
+        model_name: state.config.model_name.clone(),
         cloud_api_usage_token: state.config.cloud_api_usage_token.clone(),
         org_id: auth.org_id.clone(),
         workspace_id: auth.workspace_id.clone(),
         api_key_id: auth.api_key_id.clone(),
-        discount_to_user,
-        model_label,
         request_id: auth.request_id.clone(),
         request_source: auth.request_source,
-        delivery: state.usage_report_delivery.clone(),
     })
 }
 
@@ -1078,8 +950,7 @@ pub(crate) fn report_stream_usage_on_finalize(
 
 /// Complete a usage event for cloud-api's `/v1/internal/usage`: the subject
 /// identity it attributes the usage to (`organization_id`, `workspace_id`,
-/// `api_key_id`) and, when the deployment has one, the top-level
-/// `discount_to_user` it bills at, the same value `/v1/models` publishes.
+/// `api_key_id`).
 /// Pure (no I/O) so it can be unit-tested. `spawn_usage_report` calls it only
 /// after `service_path_unavailable_reason` confirmed all three identity fields
 /// are present. A body that is not a JSON object is left untouched and its
@@ -1106,12 +977,6 @@ pub(crate) fn complete_usage_body(
             map.insert(field.to_string(), serde_json::Value::String(value.clone()));
         }
     }
-    if let Some(discount) = reporter.discount_to_user {
-        map.insert(
-            "discount_to_user".to_string(),
-            serde_json::Value::from(discount),
-        );
-    }
     Ok(())
 }
 
@@ -1121,9 +986,9 @@ pub(crate) fn complete_usage_body(
 /// unavailable (missing usage token or identity fields) we log an error and
 /// skip — never post to the deleted endpoint.
 ///
-/// The report is checked and completed here and then handed to the process's
-/// `UsageReportDelivery`, which sends it off the request path: once, with a
-/// 5 second timeout, unless `VLLM_PROXY_USAGE_REPORT_*` says otherwise.
+/// The report is checked and completed here and then handed to
+/// `usage_report::submit`, which sends it off the request path: once, with a
+/// 5 second timeout.
 pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json::Value) {
     if let Some(outcome) = reporter.service_path_unavailable_reason() {
         record_usage_report_outcome(reporter, outcome, None);
@@ -1150,7 +1015,7 @@ pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json:
     }
 
     // Add the subject identity cloud-api's `/v1/internal/usage` handler
-    // attributes the usage to, and the configured discount.
+    // attributes the usage to.
     if let Err(body_kind) = complete_usage_body(reporter, &mut body) {
         record_usage_report_outcome(reporter, UsageReportOutcome::InvalidBody, None);
         // Today every call site builds the body via `serde_json::json!({…})`
@@ -1172,7 +1037,6 @@ pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json:
         return;
     }
 
-    // Serialized once: a retry sends exactly the bytes of the first attempt.
     let payload = match serde_json::to_vec(&body) {
         Ok(payload) => bytes::Bytes::from(payload),
         Err(_error) => {
@@ -1190,10 +1054,8 @@ pub(crate) fn spawn_usage_report(reporter: &UsageReporter, mut body: serde_json:
             return;
         }
     };
-    reporter.delivery.submit(crate::usage_report::Job {
+    crate::usage_report::submit(crate::usage_report::Job {
         body: payload,
-        completed_at: std::time::Instant::now(),
-        emitted_at: std::time::SystemTime::now(),
         reporter: reporter.clone(),
     });
 }
@@ -1206,13 +1068,6 @@ pub struct ProxyOpts {
     pub id_prefix: String,
     /// Model name included in the signed text.
     pub model_name: String,
-    /// `model` label of the completed-request metrics: `None` unless
-    /// `model_name` is an entry of a model list (`model_metrics.rs`).
-    pub model_label: crate::model_metrics::ModelLabel,
-    /// Gateway list mode: what a stream that fails after its 200 is counted
-    /// under (`model_metrics::count_stream_error`). `None` for a process that
-    /// serves one model and on every route but chat/completions.
-    pub model_request: Option<crate::model_metrics::ModelRequest>,
     /// If set, report usage to the cloud API after a successful response.
     pub usage_reporter: Option<UsageReporter>,
     /// What kind of usage to extract from the response.
@@ -1242,16 +1097,8 @@ pub struct ProxyOpts {
     /// watchdog. Kept per-request so routes can apply the configured value to
     /// both native streaming and internally reassembled JSON requests.
     pub stream_idle_timeout_secs: u64,
-    /// Emit `: keep-alive` SSE comments to the client whenever the upstream
-    /// stream has been silent for this many seconds (0 = off). Comments are
-    /// not part of the signed/hashed response bytes.
-    pub sse_keepalive_secs: u64,
     /// See `Config::map_queue_full_to_429`.
     pub map_queue_full_to_429: bool,
-    /// See `Config::stream_error_peek_ms` (streaming requests only).
-    pub stream_error_peek_ms: u64,
-    /// See `Config::stream_commit_ms` (streaming requests only).
-    pub stream_commit_ms: u64,
     /// Shape of the reassembled response when forwarding an SSE stream as
     /// a non-streaming JSON body. Defaults to `ChatCompletion`; the
     /// `/v1/completions` route sets this to `TextCompletion`.
@@ -1265,130 +1112,9 @@ pub struct ProxyOpts {
     /// Optional vLLM data-parallel engine rank. Chat routes derive this from a
     /// stable conversation prefix when `VLLM_DATA_PARALLEL_SIZE` is configured.
     pub upstream_data_parallel_rank: Option<usize>,
-    /// Lane admission permit (gateway mode, `admission.rs`). Holds one budget
-    /// slot until the response is complete; the streaming path moves it into
-    /// the pump task next to `backend_guard`. `None` when admission is off.
-    pub admission: Option<crate::admission::Permit>,
     /// Retry once on another healthy backend when the connection to the
     /// chosen one fails before anything was sent (`VLLM_BACKEND_CONNECT_FAILOVER`).
     pub connect_failover: Option<ConnectFailover>,
-    /// Deadline for the upstream's first event (gateway mode,
-    /// `VLLM_PROXY_FIRST_TOKEN_DEADLINE_MS`). `Some` replaces the commit
-    /// window for this streaming request: the handler waits for the upstream
-    /// verdict until the deadline and refuses with 429 rather than commit a
-    /// 200 the caller is about to cancel. `None` everywhere else.
-    pub first_token_deadline: Option<FirstTokenDeadline>,
-}
-
-/// A streaming request's first-token deadline, built once per request by the
-/// route (`proxy::first_token_deadline`).
-#[derive(Clone, Copy, Debug)]
-pub struct FirstTokenDeadline {
-    /// Arrival at the proxy, so authentication and pre-dispatch validation
-    /// count against the deadline (`RequestStart`). A connection fail-over
-    /// does not restart it: the caller's clock does not restart either.
-    pub started_at: std::time::Instant,
-    /// The computed budget: base + slope × estimated prompt tokens.
-    pub budget: std::time::Duration,
-    /// The estimate the budget was computed from, for the refusal log line.
-    pub estimated_tokens: u64,
-    /// `Retry-After` value on the refusal.
-    pub retry_after_secs: u64,
-    /// `model` label of the refusal counter (`model_metrics.rs`).
-    pub model: crate::model_metrics::ModelLabel,
-}
-
-impl FirstTokenDeadline {
-    /// What is left of the budget, or `None` once it has passed.
-    fn remaining(&self) -> Option<std::time::Duration> {
-        self.budget.checked_sub(self.started_at.elapsed())
-    }
-
-    fn expired(&self) -> bool {
-        self.remaining().is_none()
-    }
-
-    /// The 429 the caller gets instead of a 200 it would have cancelled.
-    fn refusal(&self) -> AppError {
-        crate::model_metrics::model_counter!(self.model, "first_token_deadline_refusals_total")
-            .increment(1);
-        info!(
-            model = self.model,
-            deadline_ms = self.budget.as_millis() as u64,
-            waited_ms = self.started_at.elapsed().as_millis() as u64,
-            estimated_tokens = self.estimated_tokens,
-            "First-token deadline passed, refusing"
-        );
-        AppError::Overloaded {
-            reason: "first_token_deadline",
-            retry_after_secs: self.retry_after_secs,
-        }
-    }
-}
-
-/// Settle a first-token deadline that has just passed against a verdict the
-/// streaming task may be handing over at that very moment, and say which one
-/// won: `Some(verdict)` means the upstream did (the task is past its hand-off
-/// and already pumping the stream, so the request is served), `None` means the
-/// request is refused.
-///
-/// The closing of the channel is what makes the election atomic — the timeout
-/// alone is not enough, because the task's `send` can still succeed between
-/// the receiver's last poll and the handler giving up. After `close()` every
-/// `send` fails, and `try_recv` still returns a value sent before it. The flag
-/// is stored first so a failing `send` always observes it: the task then drops
-/// the upstream attempt instead of reading the drop as a client disconnect.
-///
-/// The flag needs its own fence: `close()` publishes with a relaxed store, so
-/// seeing the channel closed is not on its own an acquire of the store above
-/// it. Both sides fence (`deadline_refused` on the task side), which orders
-/// the two in the global `SeqCst` order whatever the target.
-fn elect_over_deadline(
-    start_rx: &mut tokio::sync::oneshot::Receiver<Result<(), AppError>>,
-    refused: &std::sync::atomic::AtomicBool,
-) -> Option<Result<(), AppError>> {
-    refused.store(true, std::sync::atomic::Ordering::SeqCst);
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    start_rx.close();
-    start_rx.try_recv().ok()
-}
-
-/// Whether the handler gave up on this request's first-token deadline. The
-/// fence is the other half of `elect_over_deadline`'s.
-fn deadline_refused(refused: &std::sync::atomic::AtomicBool) -> bool {
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    refused.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// The first-token deadline for a chat/completions request, or `None` when it
-/// does not get one: the feature is off, the request is not a stream, or its
-/// computed deadline is above the cap (those keep the commit window and the
-/// keep-alives). `estimate` is the request's input estimate, already computed
-/// for the tier decision. The deadline itself is a stream timing of the
-/// process; `model` supplies the lane whose `Retry-After` the refusal carries.
-pub fn first_token_deadline(
-    state: &AppState,
-    model: &crate::model_list::ModelView<'_>,
-    started_at: std::time::Instant,
-    estimate: Option<crate::context_tier::Estimate>,
-    is_stream: bool,
-) -> Option<FirstTokenDeadline> {
-    if !is_stream {
-        return None;
-    }
-    let estimated_tokens = estimate?.tokens();
-    Some(FirstTokenDeadline {
-        started_at,
-        budget: state.config.first_token_deadline(estimated_tokens)?,
-        estimated_tokens,
-        // Same wait the lane's own refusals advertise; the engine's queue
-        // drains in seconds.
-        retry_after_secs: model
-            .admission
-            .config()
-            .map_or(2, |config| config.retry_after.as_secs().max(1)),
-        model: model.label,
-    })
 }
 
 /// Where a chat/completions request may be re-sent when the connection to
@@ -1399,17 +1125,6 @@ pub struct ConnectFailover {
     pub path: &'static str,
     /// Index of the backend the request is currently placed on.
     pub index: usize,
-    /// Context tier the replacement must belong to (`None` = the whole pool,
-    /// see `context_tier.rs`).
-    pub tier: Option<crate::context_tier::ContextTier>,
-    /// `Config::backend_tier_strict`: whether `tier` is re-resolved
-    /// (`context_tier::recheck_restriction`) to `None` once it empties, or
-    /// stays pinned so an empty tier is refused instead.
-    pub strict: bool,
-    /// `Config::admission_retry_after_secs`: `Retry-After` for the 503
-    /// `AppError::tier_unavailable` refusal below, when admission is off and
-    /// there is no `Permit` to carry it instead.
-    pub retry_after_secs: u64,
     /// `Config::backend_max_inflight`: the replacement is bound like the
     /// first placement.
     pub max_conns: Option<u32>,
@@ -1419,6 +1134,10 @@ pub struct ConnectFailover {
         crate::backend_affinity::ConversationKey,
     )>,
 }
+
+/// `Retry-After` when a connection fail-over finds every other healthy
+/// backend at its bound.
+const FAILOVER_REFUSAL_RETRY_AFTER_SECS: u64 = 2;
 
 fn build_upstream_request(
     client: &reqwest::Client,
@@ -1489,148 +1208,48 @@ async fn send_upstream(
     endpoint: &'static str,
 ) -> Result<reqwest::Response, AppError> {
     let upstream_start = std::time::Instant::now();
-    // The lane's time-to-first-token clock starts here. The engine sends the
-    // SSE response headers only once it has something to say, so measuring
-    // from the response would skip exactly the wait we care about: queueing
-    // and prefill. Idempotent, so a fail-over keeps the original start.
-    if let Some(permit) = opts.admission.as_ref() {
-        permit.mark_dispatched();
-    }
     let first = build_upstream_request(client, url, body.clone(), opts)
         .send()
         .await;
     let response = match first {
         Ok(response) => response,
         Err(error) if error.is_connect() && opts.connect_failover.is_some() => {
-            let (pool, path, failed, tier, strict, retry_after_secs, max_conns, affinity) = {
+            let (pool, path, failed, max_conns, affinity) = {
                 let failover = opts.connect_failover.as_ref().expect("checked above");
                 (
                     failover.pool.clone(),
                     failover.path,
                     failover.index,
-                    failover.tier,
-                    failover.strict,
-                    failover.retry_after_secs,
                     failover.max_conns,
                     failover.affinity.clone(),
                 )
             };
             mark_backend_unreachable(&pool, failed);
-            // The host is out of rotation either way, but a connection that
-            // failed after the request's first-token deadline is not retried
-            // elsewhere: the handler has refused it, or is about to, so the
-            // retry would only make another engine work for nobody.
-            if opts
-                .first_token_deadline
-                .is_some_and(|deadline| deadline.expired())
-            {
-                return Err(terminal_transport_error(error, opts.admission.as_ref()));
-            }
-            // The failed host may have been its tier's last one: re-resolve
-            // the restriction now that it is out of the rotation, so the
-            // request falls back to the other tier instead of being refused
-            // (non-strict). Strict mode never lifts it (see
-            // `recheck_restriction`); the check below refuses instead.
-            let tier =
-                tier.and_then(|tier| crate::context_tier::recheck_restriction(&pool, tier, strict));
-            // Re-resolve destination limits after failure. Borrowing keeps
-            // configured host counts; legacy mode follows healthy counts.
-            let limits = opts
-                .admission
-                .as_ref()
-                .and_then(|permit| permit.backend_limits(&pool));
-            let next = {
-                let avoid = |index: usize| {
-                    opts.admission
-                        .as_ref()
-                        .is_some_and(|permit| permit.backend_saturated(index))
-                };
-                let engine = |index: usize| opts.admission.as_ref().and_then(|p| p.engine(index));
-                let policy = crate::backend_pool::Policy {
-                    max_conns,
-                    max_conns_by_backend: limits.as_deref(),
-                    requested_tier: opts.admission.as_ref().map(|p| p.requested_tier()),
-                    avoid: &avoid,
-                    engine: &engine,
-                    tier,
-                    hold_pin_at_limit: false,
-                };
-                pool.select_excluding(failed, &policy)
-            };
-            let Some(next) = next else {
-                // Strict mode kept `tier` pinned above even though it is now
-                // empty: a healthy host elsewhere in the pool is not
-                // somewhere this request may go. Refuse deterministically
-                // rather than falling through to the generic host-share or
-                // exhausted cases below, which would either misreport the
-                // reason or (admission off) return a 502 that counts against
-                // upstream uptime the way a 429/503 does not.
-                //
-                // Gated on `strict` explicitly, not just on `tier` being
-                // `Some`: non-strict already lifts `tier` to `None` above
-                // whenever `recheck_restriction` saw the tier empty, but a
-                // concurrent request can empty it again between that check
-                // and `select_excluding` above, which would otherwise trip
-                // this block in non-strict mode too and refuse instead of
-                // falling through to the pre-existing host-share/exhausted
-                // handling below.
-                if strict && tier.is_some_and(|t| pool.healthy_count_in(Some(t)) == 0) {
-                    crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "refused")
+            let policy = crate::backend_pool::Policy { max_conns };
+            let Some(next) = pool.select_excluding(failed, &policy) else {
+                if pool.has_healthy_other_than(failed) && max_conns.is_some() {
+                    // Pool proxy bounded per backend (`VLLM_BACKEND_MAX_INFLIGHT`)
+                    // and every other healthy backend is at the bound: a 429,
+                    // as when the first placement finds all of them full, not
+                    // a 502 that counts against upstream uptime.
+                    metrics::counter!("backend_failover_total", "outcome" => "refused")
                         .increment(1);
-                    warn!(
-                        tier = tier.map_or("none", crate::context_tier::ContextTier::as_str),
-                        backend = %sanitized_upstream_url_for_logs(url),
-                        "Context tier has no healthy backend after fail-over, refusing"
-                    );
-                    return Err(match opts.admission.as_ref() {
-                        Some(permit) => {
-                            permit.abandon();
-                            AppError::from(permit.reject_tier_unavailable())
-                        }
-                        None => AppError::tier_unavailable(retry_after_secs),
+                    metrics::counter!("admission_rejections_total", "reason" => "host_share")
+                        .increment(1);
+                    return Err(AppError::Overloaded {
+                        reason: "host_share",
+                        retry_after_secs: FAILOVER_REFUSAL_RETRY_AFTER_SECS,
                     });
                 }
-                if pool.has_healthy_other_than(failed) {
-                    if let Some(permit) = opts.admission.as_ref() {
-                        // Somewhere to go, but every candidate is at its share
-                        // or steered around: that is admission, not an outage.
-                        // Nothing waited on an engine here either.
-                        permit.abandon();
-                        return Err(AppError::from(permit.reject_host_share()));
-                    }
-                    if max_conns.is_some() {
-                        // Pool proxy bounded per backend (`VLLM_BACKEND_MAX_INFLIGHT`)
-                        // and every other healthy backend is at the bound: the
-                        // same 429 the first placement gives when all are full,
-                        // not a 502 that counts against upstream uptime.
-                        crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "refused")
-                            .increment(1);
-                        crate::model_metrics::model_counter!(pool.model(), "admission_rejections_total", "reason" => "host_share")
-                            .increment(1);
-                        return Err(AppError::Overloaded {
-                            reason: "host_share",
-                            retry_after_secs,
-                        });
-                    }
-                }
-                crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "exhausted").increment(1);
+                metrics::counter!("backend_failover_total", "outcome" => "exhausted").increment(1);
                 warn!(
                     backend = %sanitized_upstream_url_for_logs(url),
                     error_kind = "connect",
                     "Backend unreachable and no other healthy backend to fail over to"
                 );
-                abandon_without_dispatch(opts.admission.as_ref());
                 return Err(upstream_unreachable());
             };
-            if next.backend.tier == crate::context_tier::ContextTier::Base {
-                if let Some(permit) = opts.admission.as_ref() {
-                    if let Err(rejected) = permit.count_as_base() {
-                        permit.abandon();
-                        return Err(AppError::from(rejected));
-                    }
-                }
-            }
-            crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "retried").increment(1);
+            metrics::counter!("backend_failover_total", "outcome" => "retried").increment(1);
             warn!(
                 failed_backend = %sanitized_upstream_url_for_logs(url),
                 next_backend = %sanitized_upstream_url_for_logs(&next.backend.base_url),
@@ -1640,9 +1259,6 @@ async fn send_upstream(
             *url = next.backend.url(path);
             if let Some(failover) = opts.connect_failover.as_mut() {
                 failover.index = next.index;
-            }
-            if let Some(permit) = opts.admission.as_ref() {
-                permit.attach_backend(next.index);
             }
             opts.backend_guard = Some(next.guard);
             match build_upstream_request(client, url, body, opts).send().await {
@@ -1655,14 +1271,13 @@ async fn send_upstream(
                 }
                 Err(error) if error.is_connect() => {
                     mark_backend_unreachable(&pool, next.index);
-                    crate::model_metrics::model_counter!(pool.model(), "backend_failover_total", "outcome" => "exhausted")
+                    metrics::counter!("backend_failover_total", "outcome" => "exhausted")
                         .increment(1);
                     warn!(
                         backend = %sanitized_upstream_url_for_logs(url),
                         error_kind = "connect",
                         "Fail-over backend unreachable too"
                     );
-                    abandon_without_dispatch(opts.admission.as_ref());
                     return Err(upstream_unreachable());
                 }
                 Err(error) => {
@@ -1671,7 +1286,7 @@ async fn send_upstream(
                             enc.commit_replay();
                         }
                     }
-                    return Err(terminal_transport_error(error, opts.admission.as_ref()));
+                    return Err(transport_error(error));
                 }
             }
         }
@@ -1681,58 +1296,12 @@ async fn send_upstream(
                     enc.commit_replay();
                 }
             }
-            return Err(terminal_transport_error(error, opts.admission.as_ref()));
+            return Err(transport_error(error));
         }
     };
     metrics::histogram!("upstream_request_duration_seconds", "endpoint" => endpoint)
         .record(upstream_start.elapsed().as_secs_f64());
     Ok(response)
-}
-
-/// A connection that was never established means the request did not wait on
-/// an engine: no time-to-first-token observation for it.
-fn abandon_without_dispatch(permit: Option<&crate::admission::Permit>) {
-    if let Some(permit) = permit {
-        permit.abandon();
-    }
-}
-
-/// Classify a transport failure and keep the admission observation honest: a
-/// connect failure is not a wait on an engine, a timeout is.
-fn terminal_transport_error(
-    error: reqwest::Error,
-    permit: Option<&crate::admission::Permit>,
-) -> AppError {
-    if error.is_connect() {
-        abandon_without_dispatch(permit);
-    }
-    transport_error(error)
-}
-
-/// The engine answered a lane request with an error instead of generating:
-/// no TTFT observation for it, and an admission rejection (queue full,
-/// priority abort) tells the admission controller which backend is saturated.
-/// A 429 whose parsed error type is exactly `overloaded` (the shape of
-/// `AppError::Overloaded`, which a CVM proxy answers with when it is full)
-/// counts as one too. `status` and `error_type` are `None` for an SSE error
-/// event, which has no HTTP status of its own.
-fn note_engine_error(
-    permit: Option<&crate::admission::Permit>,
-    message: Option<&str>,
-    status: Option<u16>,
-    error_type: Option<&str>,
-) {
-    let Some(permit) = permit else {
-        return;
-    };
-    permit.abandon();
-    if message.is_some_and(message_is_queue_full) || is_overloaded_rejection(status, error_type) {
-        permit.observe_backpressure();
-    }
-}
-
-fn is_overloaded_rejection(status: Option<u16>, error_type: Option<&str>) -> bool {
-    status == Some(429) && error_type == Some("overloaded")
 }
 
 /// Apply upstream tracing headers to a `reqwest::RequestBuilder`. No-op when
@@ -1848,7 +1417,6 @@ pub(crate) fn tenant_context_label(tracing_ids: Option<&TracingIds>) -> &'static
 }
 
 fn record_completed_request_metrics(
-    model_label: crate::model_metrics::ModelLabel,
     labels: RequestMetricLabels,
     input_tokens: i64,
     total_duration_ms: u128,
@@ -1862,24 +1430,12 @@ fn record_completed_request_metrics(
         ("caller", labels.caller),
         ("mode", mode),
     ];
-    let Some(model) = model_label else {
-        metrics::counter!("inference_proxy_completed_requests_total", &common_labels).increment(1);
-        metrics::counter!("inference_proxy_input_tokens_total", &common_labels)
-            .increment(input_tokens.max(0) as u64);
-        metrics::histogram!("inference_proxy_input_tokens", &common_labels)
-            .record(input_tokens.max(0) as f64);
-        metrics::histogram!("inference_proxy_request_duration_seconds", &common_labels)
-            .record(total_duration_ms as f64 / 1_000.0);
-        return;
-    };
-    // One entry of a model list: the same series, told apart by `model`.
-    let labels = crate::model_metrics::with_model(&common_labels, model);
-    metrics::counter!("inference_proxy_completed_requests_total", labels.clone()).increment(1);
-    metrics::counter!("inference_proxy_input_tokens_total", labels.clone())
+    metrics::counter!("inference_proxy_completed_requests_total", &common_labels).increment(1);
+    metrics::counter!("inference_proxy_input_tokens_total", &common_labels)
         .increment(input_tokens.max(0) as u64);
-    metrics::histogram!("inference_proxy_input_tokens", labels.clone())
+    metrics::histogram!("inference_proxy_input_tokens", &common_labels)
         .record(input_tokens.max(0) as f64);
-    metrics::histogram!("inference_proxy_request_duration_seconds", labels)
+    metrics::histogram!("inference_proxy_request_duration_seconds", &common_labels)
         .record(total_duration_ms as f64 / 1_000.0);
 }
 
@@ -1887,31 +1443,6 @@ fn record_completed_request_metrics(
 /// metric dimensions. Verified tenant IDs remain structured-log fields and
 /// are never copied into metric labels.
 pub(crate) fn record_completed_request(
-    tracing_ids: Option<&TracingIds>,
-    model_name: &str,
-    response_id: &str,
-    input_tokens: i64,
-    output_tokens: i64,
-    total_duration: std::time::Duration,
-    mode: &'static str,
-) {
-    record_completed_request_for(
-        None,
-        tracing_ids,
-        model_name,
-        response_id,
-        input_tokens,
-        output_tokens,
-        total_duration,
-        mode,
-    );
-}
-
-/// `record_completed_request` with the `model` label of the metrics
-/// (`ProxyOpts::model_label`): `None` everywhere but in a model list.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_completed_request_for(
-    model_label: crate::model_metrics::ModelLabel,
     tracing_ids: Option<&TracingIds>,
     model_name: &str,
     _response_id: &str,
@@ -1935,7 +1466,7 @@ pub(crate) fn record_completed_request_for(
         None => ("", "", ""),
     };
     let upstream_request_id = tracing_ids.and_then(TracingIds::upstream_request_id_for_logs);
-    record_completed_request_metrics(model_label, source_labels, input_tokens, total_ms, mode);
+    record_completed_request_metrics(source_labels, input_tokens, total_ms, mode);
     info!(
         request_id = %request_id,
         org_id = %org_id,
@@ -2020,12 +1551,6 @@ async fn proxy_json_request_inner(
     if !status.is_success() {
         let body = response.bytes().await.unwrap_or_else(|_| Bytes::from("{}"));
         let info = log_upstream_error(status, &url, &body, opts.tracing_ids.as_ref());
-        note_engine_error(
-            opts.admission.as_ref(),
-            info.as_ref().map(|i| i.message.as_str()),
-            Some(status.as_u16()),
-            info.as_ref().map(|i| i.error_type.as_str()),
-        );
         let effective =
             effective_error_status(status.as_u16(), info.as_ref(), opts.map_queue_full_to_429);
         if !is_pre_execution_upstream_status(effective) {
@@ -2114,20 +1639,9 @@ async fn proxy_json_request_inner(
                     }
                 })?;
                 received_upstream_progress |= stream_parser.process_chunk(&chunk);
-                if let Some(error) = stream_parser.take_error_event() {
-                    note_engine_error(
-                        opts.admission.as_ref(),
-                        error.get("message").and_then(|m| m.as_str()),
-                        None,
-                        None,
-                    );
-                }
                 if stream_parser.seen_generation_output {
                     if let Some(ref enc) = opts.replay_enc {
                         enc.commit_replay();
-                    }
-                    if let Some(permit) = opts.admission.as_ref() {
-                        permit.observe_generation_started();
                     }
                 }
                 assembler.process_chunk(&chunk);
@@ -2153,12 +1667,6 @@ async fn proxy_json_request_inner(
                 .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
             let info =
                 log_upstream_error(reqwest_status, &url, &body_bytes, opts.tracing_ids.as_ref());
-            note_engine_error(
-                opts.admission.as_ref(),
-                info.as_ref().map(|i| i.message.as_str()),
-                Some(status_code.as_u16()),
-                info.as_ref().map(|i| i.error_type.as_str()),
-            );
             let mut effective = effective_error_status(
                 status_code.as_u16(),
                 info.as_ref(),
@@ -2262,12 +1770,6 @@ async fn proxy_json_request_inner(
                 &response_bytes,
                 opts.tracing_ids.as_ref(),
             );
-            note_engine_error(
-                opts.admission.as_ref(),
-                info.as_ref().map(|i| i.message.as_str()),
-                Some(code),
-                info.as_ref().map(|i| i.error_type.as_str()),
-            );
             let effective = effective_error_status(code, info.as_ref(), opts.map_queue_full_to_429);
             if !is_pre_execution_upstream_status(effective) {
                 if let Some(ref enc) = opts.replay_enc {
@@ -2281,10 +1783,6 @@ async fn proxy_json_request_inner(
         }
         if let Some(ref enc) = opts.replay_enc {
             enc.commit_replay();
-        }
-        if let Some(permit) = opts.admission.as_ref() {
-            // The whole completion arrived at once: that is its generation start.
-            permit.observe_generation_started();
         }
         // Generate an ID if not present or blank.
         if data
@@ -2356,8 +1854,7 @@ async fn proxy_json_request_inner(
         signature_owner(opts.usage_reporter.as_ref()),
     );
 
-    record_completed_request_for(
-        opts.model_label,
+    record_completed_request(
         opts.tracing_ids.as_ref(),
         &opts.model_name,
         &chat_id,
@@ -2924,62 +2421,24 @@ impl ChoiceAssembler {
     }
 }
 
-/// How long to wait for the upstream's first SSE event before handing the
-/// stream over, when to wait at all.
-pub(crate) enum FirstEvent {
-    /// The bounded error peek (`VLLM_PROXY_STREAM_ERROR_PEEK_MS`). A first
-    /// token slower than this just times out and the stream goes on.
-    Peek(std::time::Duration),
-    /// Until it arrives: the request carries a first-token deadline, and this
-    /// event is what that deadline is about. The response headers are not
-    /// enough — an engine can send its 200 before it has generated anything
-    /// (vLLM does), which would satisfy a deadline with silence. Unbounded on
-    /// purpose: the handler ends this wait by dropping the future when the
-    /// deadline passes.
-    Deadline,
-}
+/// How long an E2EE v4 stream waits for the upstream's first SSE event
+/// (`peek_first_sse_stream`). An engine that rejects a request at admission
+/// (queue full, priority abort) still answers HTTP 200 and puts
+/// `data: {"error": …}` first: within this bound that becomes an HTTP error and
+/// the replay nonce is released, so the same encrypted request can be retried.
+/// A slower first token times the wait out and the stream goes on, so a long
+/// prefill is not held back.
+const E2EE_V4_FIRST_EVENT_PEEK: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Bounded default first-event peek for E2EE v4 streams when
-/// `VLLM_PROXY_STREAM_ERROR_PEEK_MS` is 0, so immediate admission rejections
-/// (for example queue-full 503 on the first SSE event) convert to an HTTP error,
-/// release the replay nonce, and allow gateway failover without blocking long
-/// prefills past the gateway response-header timeout.
-const E2EE_V4_DEFAULT_STREAM_ERROR_PEEK_MS: u64 = 500;
-
-impl FirstEvent {
-    pub(crate) fn for_peek_ms(stream_error_peek_ms: u64, is_v4: bool) -> Option<Self> {
-        if stream_error_peek_ms > 0 {
-            return Some(Self::Peek(std::time::Duration::from_millis(
-                stream_error_peek_ms,
-            )));
-        }
-        if is_v4 {
-            return Some(Self::Peek(std::time::Duration::from_millis(
-                E2EE_V4_DEFAULT_STREAM_ERROR_PEEK_MS,
-            )));
-        }
-        None
-    }
-
-    fn wait_for(opts: &ProxyOpts) -> Option<Self> {
-        if opts.first_token_deadline.is_some() {
-            return Some(Self::Deadline);
-        }
-        Self::for_peek_ms(
-            opts.stream_error_peek_ms,
-            opts.stream_end_transform.is_some(),
-        )
-    }
+/// The first-event wait of a stream: only E2EE v4 streams have one.
+pub(crate) fn first_event_peek(is_v4: bool) -> Option<std::time::Duration> {
+    is_v4.then_some(E2EE_V4_FIRST_EVENT_PEEK)
 }
 
 /// Open the upstream stream, or produce the error that must decide the
-/// response. The wait for the first event lives here (see `FirstEvent`): an
-/// engine that rejects at admission (queue full, priority abort) still answers
-/// HTTP 200 and puts `data: {"error": …}` first; surfacing that as a real error
-/// status lets clients retry elsewhere instead of consuming a 200 that fails
-/// mid-stream. A slow first token simply times the peek out and the stream
-/// proceeds unchanged. Dropping this future drops the upstream connection with
-/// it.
+/// response. An E2EE v4 stream first waits briefly for its first event
+/// (`first_event_peek`), so an immediate engine rejection still becomes a
+/// status. Dropping this future drops the upstream connection with it.
 async fn open_upstream_stream(
     client: &reqwest::Client,
     url: &mut String,
@@ -2992,12 +2451,6 @@ async fn open_upstream_stream(
     if !status.is_success() {
         let body = response.bytes().await.unwrap_or_else(|_| Bytes::from("{}"));
         let info = log_upstream_error(status, url, &body, opts.tracing_ids.as_ref());
-        note_engine_error(
-            opts.admission.as_ref(),
-            info.as_ref().map(|i| i.message.as_str()),
-            Some(status.as_u16()),
-            info.as_ref().map(|i| i.error_type.as_str()),
-        );
         let effective =
             effective_error_status(status.as_u16(), info.as_ref(), opts.map_queue_full_to_429);
         if !is_pre_execution_upstream_status(effective) {
@@ -3038,31 +2491,28 @@ async fn open_upstream_stream(
         }
     }
 
-    let wait = FirstEvent::wait_for(opts);
     peek_first_sse_stream(
         response,
         url,
-        wait,
+        first_event_peek(opts.stream_end_transform.is_some()),
         opts.map_queue_full_to_429,
-        opts.admission.as_ref(),
         opts.tracing_ids.as_ref(),
         opts.replay_enc.as_ref(),
     )
     .await
 }
 
-/// Peek the first SSE event of an HTTP 200 upstream stream before committing
-/// the v4 replay nonce or returning HTTP 200 to the caller. Converts immediate
-/// pre-execution SSE rejections (e.g. queue-full 503/429) into
-/// `Err(AppError::Upstream)` without committing the nonce, and chains any
-/// peeked chunks back onto the returned byte stream.
-#[allow(clippy::too_many_arguments)]
+/// Peek the first SSE event of an HTTP 200 upstream stream, for at most
+/// `wait`, before committing the v4 replay nonce or returning HTTP 200 to the
+/// caller. Converts immediate pre-execution SSE rejections (e.g. queue-full
+/// 503/429) into `Err(AppError::Upstream)` without committing the nonce, and
+/// chains any peeked chunks back onto the returned byte stream. `None` hands
+/// the stream over at once.
 pub(crate) async fn peek_first_sse_stream(
     response: reqwest::Response,
     url: &str,
-    wait: Option<FirstEvent>,
+    wait: Option<std::time::Duration>,
     map_queue_full_to_429: bool,
-    admission: Option<&crate::admission::Permit>,
     tracing_ids: Option<&TracingIds>,
     replay_enc: Option<&crate::encryption::ActiveEncryption>,
 ) -> Result<UpstreamByteStream, AppError> {
@@ -3070,20 +2520,13 @@ pub(crate) async fn peek_first_sse_stream(
     let mut peeked_chunks: Vec<Bytes> = Vec::new();
     if let Some(wait) = wait {
         use futures_util::StreamExt;
-        let deadline = match wait {
-            FirstEvent::Peek(bound) => Some(tokio::time::Instant::now() + bound),
-            FirstEvent::Deadline => None,
-        };
+        let deadline = tokio::time::Instant::now() + wait;
         let mut peek_buf: Vec<u8> = Vec::new();
         let mut saw_stream_error = false;
         let mut saw_empty_eof = false;
 
         loop {
-            let next_chunk = match deadline {
-                Some(dl) => tokio::time::timeout_at(dl, byte_stream.next()).await,
-                None => Ok(byte_stream.next().await),
-            };
-            match next_chunk {
+            match tokio::time::timeout_at(deadline, byte_stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
                     if chunk.is_empty() {
                         continue;
@@ -3122,12 +2565,6 @@ pub(crate) async fn peek_first_sse_stream(
                 url,
                 &body,
                 tracing_ids,
-            );
-            note_engine_error(
-                admission,
-                info.as_ref().map(|i| i.message.as_str()),
-                Some(code),
-                info.as_ref().map(|i| i.error_type.as_str()),
             );
             metrics::counter!("upstream_stream_first_event_errors_total").increment(1);
             let effective = effective_error_status(code, info.as_ref(), map_queue_full_to_429);
@@ -3187,47 +2624,12 @@ pub(crate) async fn peek_first_sse_stream(
 pub(crate) type UpstreamByteStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>;
 
-/// Body of a failure the client can no longer be told about with a status code.
-const LATE_STREAM_ERROR: &[u8] = br#"{"error":{"message":"Upstream request failed","type":"upstream_error","param":null,"code":null}}"#;
-
-/// Render a late upstream failure as the terminal SSE event pair an engine
-/// would have sent on an already-committed 200: the same sanitized body
-/// `AppError` produces for a status response, then `[DONE]`.
-async fn late_error_event(err: AppError) -> Bytes {
-    use http_body_util::BodyExt;
-    let body = axum::response::IntoResponse::into_response(err)
-        .into_body()
-        .collect()
-        .await
-        .map(|collected| collected.to_bytes())
-        .unwrap_or_else(|_| Bytes::from_static(LATE_STREAM_ERROR));
-    let mut frame = Vec::with_capacity(body.len() + 24);
-    frame.extend_from_slice(b"data: ");
-    frame.extend_from_slice(&body);
-    frame.extend_from_slice(b"\n\ndata: [DONE]\n\n");
-    Bytes::from(frame)
-}
-
 /// Proxy a streaming SSE request. Hashes all chunks, signs at end, caches signature.
 ///
-/// The upstream decides the HTTP status, as long as it answers within
-/// `stream_commit_ms`. That window exists because an engine sends its SSE
-/// response headers only together with its first event (SGLang kick-starts the
-/// generator before returning the stream), so a long prefill is complete
-/// silence on the wire — a 192k-token prompt measured 23.6 s of it — and an
-/// aggregator that cancels a silent provider fails the request over to someone
-/// else. Once the window expires this commits `200 text/event-stream` itself
-/// and the keep-alive comments start, which is what tells the aggregator the
-/// request is still being worked on.
-///
-/// The trade is deliberate: an upstream failure arriving after the commit can
-/// no longer be a status code and is delivered as a terminal SSE `error` event
-/// instead. Engine rejections arrive in milliseconds, well inside any sane
-/// window, but a genuine validation error can be slow when it follows the
-/// tokenization of a very large prompt (a context-length 400 measured 13.9 s on
-/// a 1.2M-token body), so size the window above the errors a deployment
-/// actually produces. Zero — the default, and every in-CVM deployment — keeps
-/// the old behavior: nothing reaches the client until the upstream has answered.
+/// The upstream decides the HTTP status: nothing reaches the client until the
+/// upstream has answered. An engine sends its SSE response headers only
+/// together with its first event (SGLang kick-starts the generator before
+/// returning the stream), so a long prefill is complete silence on the wire.
 pub async fn proxy_streaming_request(
     client: &reqwest::Client,
     url: &str,
@@ -3246,19 +2648,6 @@ async fn proxy_streaming_request_inner(
     request_body: Vec<u8>,
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
-    // A request under a first-token deadline is never committed early: it is
-    // either answered by the upstream within the deadline or refused, and the
-    // caller's own deadline is not extended by keep-alives anyway.
-    let deadline = opts.first_token_deadline;
-    if let Some(deadline) = deadline {
-        if deadline.expired() {
-            // Authentication and pre-dispatch validation already spent the
-            // budget: refuse without touching an engine. Dropping `opts` here
-            // releases the backend guard and the (undispatched) permit.
-            return Err(deadline.refusal());
-        }
-    }
-
     let request_sha256 = opts
         .request_hash
         .take()
@@ -3272,183 +2661,71 @@ async fn proxy_streaming_request_inner(
         None => (None, None),
     };
 
-    let commit_after = if deadline.is_some() {
-        0
-    } else {
-        opts.stream_commit_ms
-    };
-    let keepalive_secs = opts.sse_keepalive_secs;
     let client = client.clone();
     let mut url = url.to_string();
-    let replay_enc_for_deadline = opts.replay_enc.clone();
     let default_stream_object = match opts.response_shape {
         ResponseShape::TextCompletion => "text_completion",
         ResponseShape::ChatCompletion => "chat.completion.chunk",
     };
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
-    // Carries the upstream's verdict back while it can still become a status
-    // code. Dropping the receiver is the "already committed" signal the task
-    // below watches for.
-    let (start_tx, mut start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
-    // Set by the handler when it gives up on the first-token deadline, always
-    // before `start_rx` is dropped: the task must then drop the upstream
-    // attempt instead of reading that drop as "the response was committed"
-    // (and the dropped body channel as a client disconnect).
-    let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let task_refused = refused.clone();
+    // Carries the upstream's verdict back, which decides the status. The
+    // receiver is dropped early only with the handler itself, when the client
+    // leaves before a response exists: the task below watches for that.
+    let (mut start_tx, start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
 
     // Consume upstream and forward chunks. Uses select! on tx.closed() to
     // detect client disconnect while waiting for upstream data, preventing
     // resource leaks from abandoned connections. Instrumented with the request
     // span: a spawned task does not inherit it, and opening the upstream (the
     // connect failures and fail-overs, and every failure before the first
-    // event) happens in here now, where those lines are only useful with the
+    // event) happens in here, where those lines are only useful with the
     // request_id on them.
     let task = async move {
         let upstream_start = std::time::Instant::now();
-        let mut start_tx = Some(start_tx);
-        let mut committed = false;
 
-        // Opening the upstream stream is itself a wait — the engine answers
-        // only when it has something to say. Keep-alives run here too, from
-        // the moment the response is committed, so the client is not left
-        // staring at a silent socket for the whole prefill.
-        let encrypted = opts.chunk_transform.is_some();
+        // Opening the upstream stream is itself a wait: the engine answers
+        // only when it has something to say.
         let opened = {
             let open = open_upstream_stream(&client, &mut url, request_body, &mut opts);
             tokio::pin!(open);
-            let mut keepalive =
-                tokio::time::interval(std::time::Duration::from_secs(keepalive_secs.max(1)));
-            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            keepalive.tick().await;
+            let mut handler_gone = false;
             loop {
                 tokio::select! {
-                    // Biased so that a handler that is already gone is seen
-                    // before `open` is polled: a request refused on its
-                    // deadline before this task's first poll never reaches an
-                    // engine at all. The arm disables itself once committed,
-                    // so it cannot starve the others. The order settles every
-                    // tie deterministically, feature on or off: handler gone,
-                    // upstream verdict, client disconnect, keep-alive — a tick
-                    // that is ready at the same instant as a disconnect can no
-                    // longer swallow its log line and counter.
+                    // Biased so that the order settles every tie
+                    // deterministically: handler gone, upstream verdict,
+                    // client disconnect. A verdict that is ready when the
+                    // client leaves is therefore still taken. The first arm
+                    // disables itself, so it cannot starve the others.
                     biased;
-                    _ = async {
-                        start_tx
-                            .as_mut()
-                            .expect("kept until the verdict is sent")
-                            .closed()
-                            .await
-                    }, if !committed => {
-                        if deadline_refused(&task_refused) {
-                            // The handler answered 429 on the first-token
-                            // deadline. Dropping `open` here aborts the
-                            // upstream request so the engine stops working on
-                            // it, and returning releases the backend guard
-                            // and the admission permit with `opts`. Not a
-                            // client disconnect: nothing is logged or counted.
-                            return;
-                        }
-                        committed = true;
-                        keepalive.reset();
-                    }
+                    _ = start_tx.closed(), if !handler_gone => handler_gone = true,
                     opened = &mut open => break opened,
-                    _ = tx.closed(), if committed => {
+                    _ = tx.closed(), if handler_gone => {
+                        // Dropping `open` here aborts the upstream request so
+                        // the engine stops working on it, and returning
+                        // releases the backend guard with `opts`.
                         info!("Client disconnected before the upstream answered");
                         metrics::counter!("stream_client_disconnects_total").increment(1);
                         return;
-                    }
-                    _ = keepalive.tick(), if committed && keepalive_secs > 0 => {
-                        if tx
-                            .send(Ok(Bytes::from_static(SSE_KEEPALIVE_COMMENT)))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        metrics::counter!("sse_keepalive_comments_total").increment(1);
                     }
                 }
             }
         };
 
-        // The deadline can pass while the upstream is being opened, and the
-        // hand-off below is the election (see `elect_over_deadline`): a send
-        // that fails can only have failed on the channel the handler closed
-        // after setting the flag, so the load then sees it and this request is
-        // refused; a send that succeeds is picked up by the handler's own
-        // `try_recv` and the stream is served. Nothing is reported for a
-        // refused request — no usage, no late error, no disconnect. This first
-        // check is only an early exit; a return here leaves nothing sent, so
-        // the handler refuses.
-        if deadline_refused(&task_refused) {
-            return;
-        }
-
-        // List mode: what a failure of this stream is counted under
-        // (`model_metrics::count_stream_error`), decided once, as the
-        // upstream answers. Nothing when the client is already gone by then:
-        // it left on its 200 or before any status was sent, and that is a
-        // disconnect, not a failed stream.
-        let stream_errors = opts.model_request.filter(|_| !tx.is_closed());
-
         let byte_stream = match opened {
             Ok(stream) => {
-                let delivered = start_tx
-                    .take()
-                    .is_some_and(|sender| sender.send(Ok(())).is_ok());
-                if !delivered && deadline_refused(&task_refused) {
-                    return;
-                }
+                // Undelivered when the client just left: the loop below sees
+                // that and ends as it does for any client that leaves.
+                let _ = start_tx.send(Ok(()));
                 stream
             }
             Err(err) => {
-                let undelivered = match start_tx.take() {
-                    Some(sender) => sender
-                        .send(Err(err))
-                        .err()
-                        .and_then(|verdict| verdict.err()),
-                    None => Some(err),
-                };
-                if let Some(err) = undelivered {
-                    if deadline_refused(&task_refused) {
-                        return;
-                    }
-                    // Too late for a status line: the client already has a 200.
+                if let Err(Err(err)) = start_tx.send(Err(err)) {
+                    // The client left just as the upstream failed: nobody is
+                    // told. Rendering the error still counts it (and logs it,
+                    // when it is an internal one).
                     metrics::counter!("stream_late_upstream_errors_total").increment(1);
-                    crate::model_metrics::count_stream_error(stream_errors);
-                    let sanitized = err.for_encrypted_request(encrypted);
-                    let event_bytes = if let Some(ref end_tx) = opts.stream_end_transform {
-                        let meta = crate::encryption::StreamEndMetadata {
-                            id: None,
-                            object: Some(default_stream_object.to_string()),
-                            created: None,
-                            model: Some(opts.model_name.clone()),
-                        };
-                        let (code, err_type) = match &sanitized {
-                            AppError::Upstream { status, .. } => {
-                                (Some(status.as_u16()), "upstream_error")
-                            }
-                            AppError::UpstreamParsed {
-                                status, error_type, ..
-                            } => (Some(status.as_u16()), error_type.as_str()),
-                            AppError::Overloaded { .. } => (Some(429), "overloaded"),
-                            _ => (Some(502), "upstream_error"),
-                        };
-                        if let Ok(abort_val) = end_tx.build_abort(&meta, code, err_type) {
-                            if let Ok(serialized) = serde_json::to_string(&abort_val) {
-                                Bytes::from(format!("data: {serialized}\n\ndata: [DONE]\n\n"))
-                            } else {
-                                late_error_event(sanitized).await
-                            }
-                        } else {
-                            late_error_event(sanitized).await
-                        }
-                    } else {
-                        late_error_event(sanitized).await
-                    };
-                    let _ = tx.send(Ok(event_bytes)).await;
+                    let _ = err.into_response();
                 }
                 return;
             }
@@ -3462,13 +2739,10 @@ async fn proxy_streaming_request_inner(
         let cache = opts.cache;
         let usage_reporter = opts.usage_reporter;
         let model_name = opts.model_name;
-        let model_label = opts.model_label;
         let chunk_transform = opts.chunk_transform;
         let stream_end_transform = opts.stream_end_transform;
         let backend_guard = opts.backend_guard;
-        let admission = opts.admission;
         let stream_idle_timeout_secs = opts.stream_idle_timeout_secs;
-        let sse_keepalive_secs = keepalive_secs;
 
         use futures_util::StreamExt;
 
@@ -3476,9 +2750,6 @@ async fn proxy_streaming_request_inner(
         // Keep backend_guard alive for the full duration of the stream
         // so active_conns tracking is accurate for least-connections selection.
         let _backend_guard = backend_guard;
-        // Same for the admission permit: the budget slot is held until the
-        // stream ends, and the first chunk is its TTFT sample.
-        let admission = admission;
 
         let mut byte_stream = std::pin::pin!(byte_stream);
         let mut hasher = Sha256::new();
@@ -3493,17 +2764,7 @@ async fn proxy_streaming_request_inner(
             .with_served_model(usage_reporter.as_ref().map(|_| model_name.clone()))
             .with_default_object(default_stream_object);
 
-        // Keep-alive comments while the upstream is silent (queueing, long
-        // prefill, grammar compilation): SSE consumers ignore comment lines,
-        // but intermediaries with a read timeout would otherwise cancel the
-        // request. Reset on every upstream chunk; the first tick is immediate
-        // and consumed here so the first comment waits a full period.
-        let mut keepalive =
-            tokio::time::interval(std::time::Duration::from_secs(sse_keepalive_secs.max(1)));
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
-        // Idle watchdog deadline, measured from the last upstream chunk so the
-        // keep-alive ticks (which also wake this loop) cannot push it back.
+        // Idle watchdog deadline, measured from the last upstream chunk.
         let idle_timeout = std::time::Duration::from_secs(stream_idle_timeout_secs);
         let mut last_upstream_chunk = tokio::time::Instant::now();
 
@@ -3512,31 +2773,17 @@ async fn proxy_streaming_request_inner(
                 chunk = byte_stream.next() => {
                     match chunk {
                         Some(Ok(chunk)) => {
-                            keepalive.reset();
                             last_upstream_chunk = tokio::time::Instant::now();
                             received_upstream_progress |= parser.process_chunk(&chunk);
-                            // An engine rejection that arrived after the peek
-                            // window (or split across chunks) is already on a
-                            // committed 200; admission still learns about it,
-                            // and it is not a generation event.
-                            if let Some(error) = parser.take_error_event() {
+                            // An engine rejection that arrives as an event is
+                            // already on a 200.
+                            if parser.take_error_event().is_some() {
                                 metrics::counter!(
                                     "upstream_stream_error_events_total",
                                     "phase" => "after_headers"
                                 )
                                 .increment(1);
                                 error_event_seen = true;
-                                note_engine_error(
-                                    admission.as_ref(),
-                                    error.get("message").and_then(|m| m.as_str()),
-                                    None,
-                                    None,
-                                );
-                            }
-                            if parser.seen_generation_output {
-                                if let Some(permit) = admission.as_ref() {
-                                    permit.observe_generation_started();
-                                }
                             }
 
                             // Normalize (and encrypt, if active) the chunk, then hash
@@ -3618,14 +2865,6 @@ async fn proxy_streaming_request_inner(
                     metrics::counter!("stream_client_disconnects_total").increment(1);
                     downstream_closed = true;
                     break;
-                }
-                _ = keepalive.tick(), if sse_keepalive_secs > 0 => {
-                    // Not hashed: comments are transport padding, not response content.
-                    if tx.send(Ok(Bytes::from_static(SSE_KEEPALIVE_COMMENT))).await.is_err() {
-                        downstream_closed = true;
-                        break;
-                    }
-                    metrics::counter!("sse_keepalive_comments_total").increment(1);
                 }
                 _ = tokio::time::sleep_until(last_upstream_chunk + idle_timeout),
                     if stream_idle_timeout_secs > 0 && received_upstream_progress => {
@@ -3719,12 +2958,6 @@ async fn proxy_streaming_request_inner(
             && !error_event_seen
             && !transformer.aborted
             && (!transformer.is_v4() || transformer.clean_end_emitted);
-        // Once per stream: its 200 is out and it then failed, on an engine
-        // error event or by not completing. A client that left in the middle
-        // is not a failure of the stream.
-        if error_event_seen || (!completed_cleanly && !downstream_closed) {
-            crate::model_metrics::count_stream_error(stream_errors);
-        }
         if !completed_cleanly && !downstream_closed {
             let reason = incomplete_reason.unwrap_or("missing_done");
             metrics::counter!(
@@ -3809,8 +3042,7 @@ async fn proxy_streaming_request_inner(
 
                 if signature_cached {
                     let (input_tokens, output_tokens) = parser.usage.unwrap_or((0, 0));
-                    record_completed_request_for(
-                        model_label,
+                    record_completed_request(
                         completion_tracing_ids.as_ref(),
                         &model_name,
                         id,
@@ -3837,58 +3069,14 @@ async fn proxy_streaming_request_inner(
         tracing::Span::current(),
     ));
 
-    // The upstream gets `commit_after` to prove itself; past that the response
-    // is committed and any failure becomes a stream event instead of a status.
-    // Under a first-token deadline the wait is bounded by the deadline
-    // instead: the caller's own timer is already running, and a 200 it cancels
-    // is booked against us as a timeout while a 429 is not.
-    let verdict = if let Some(deadline) = deadline {
-        match tokio::time::timeout(deadline.remaining().unwrap_or_default(), &mut start_rx).await {
-            Ok(received) => Some(received),
-            Err(_elapsed) => match elect_over_deadline(&mut start_rx, &refused) {
-                Some(verdict) => Some(Ok(verdict)),
-                None => {
-                    // The streaming task was already spawned and may have dispatched
-                    // bytes to the upstream engine; commit the replay nonce and return
-                    // a non-retryable 504 for v4 so no caller or gateway retries on
-                    // another proxy instance.
-                    if let Some(ref enc) = replay_enc_for_deadline {
-                        enc.commit_replay();
-                        let _ = deadline.refusal();
-                        return Err(AppError::UpstreamParsed {
-                            status: StatusCode::GATEWAY_TIMEOUT,
-                            message: "Upstream did not respond before deadline".to_string(),
-                            error_type: "upstream_request_timeout".to_string(),
-                        });
-                    }
-                    return Err(deadline.refusal());
-                }
-            },
-        }
-    } else if commit_after > 0 {
-        match tokio::time::timeout(std::time::Duration::from_millis(commit_after), start_rx).await {
-            Ok(received) => Some(received),
-            Err(_elapsed) => {
-                metrics::counter!("stream_committed_before_upstream_total").increment(1);
-                debug!(
-                    commit_after_ms = commit_after,
-                    "Committing the SSE response before the upstream answered"
-                );
-                None
-            }
-        }
-    } else {
-        Some(start_rx.await)
-    };
-    match verdict {
-        Some(Ok(Ok(()))) => {}
-        Some(Ok(Err(err))) => return Err(err),
-        Some(Err(_recv)) => {
+    match start_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
+        Err(_recv) => {
             return Err(AppError::Internal(anyhow::anyhow!(
                 "streaming task ended before the upstream answered"
             )))
         }
-        None => {}
     }
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -4500,8 +3688,7 @@ async fn proxy_multipart_request_inner(
         signature_owner(opts.usage_reporter.as_ref()),
     );
 
-    record_completed_request_for(
-        opts.model_label,
+    record_completed_request(
         opts.tracing_ids.as_ref(),
         &opts.model_name,
         &response_id,
@@ -4666,8 +3853,7 @@ pub(crate) async fn sign_and_cache_json_response(
     );
 
     if let Some(completion) = completion {
-        record_completed_request_for(
-            opts.model_label,
+        record_completed_request(
             opts.tracing_ids.as_ref(),
             &opts.model_name,
             &chat_id,
@@ -5114,21 +4300,18 @@ mod tests {
     ) -> UsageReporter {
         UsageReporter {
             http_client: reqwest::Client::new(),
-            cloud_api_url: Some("http://cloud-api.invalid".to_string()),
+            cloud_api_url: "http://cloud-api.invalid".to_string(),
             model_name: "test-model".to_string(),
             cloud_api_usage_token: usage_token.map(String::from),
             org_id: org_id.map(String::from),
             workspace_id: workspace_id.map(String::from),
             api_key_id: api_key_id.map(String::from),
-            discount_to_user: None,
-            model_label: None,
             request_id: Some("550e8400-e29b-41d4-a716-446655440000".to_string()),
             request_source: RequestSource {
                 auth_path: AuthPath::CloudApiKey,
                 ingress_route: IngressRouteKind::Canonical,
                 caller: crate::auth::CALLER_API_KEY,
             },
-            delivery: Default::default(),
         }
     }
 
@@ -5165,92 +4348,30 @@ mod tests {
         assert!(!reporter_with(None, None, None, None).can_use_service_token_path());
     }
 
-    /// The reporter's cloud-api URL is required over HTTP and not over SQS.
     #[test]
-    fn the_reporter_gate_needs_cloud_api_only_over_http() {
-        assert!(may_report(Some("https://cloud"), true));
-        assert!(!may_report(None, true));
-        assert!(may_report(None, false));
-        assert!(may_report(Some("https://cloud"), false));
-    }
+    fn complete_usage_body_adds_the_identity_only() {
+        let mut body = build_usage_body(
+            &UsageType::ChatCompletion,
+            &serde_json::json!({"usage": {"prompt_tokens": 12, "completion_tokens": 7}}),
+            "test-model",
+            "chatcmpl-1",
+        )
+        .unwrap();
+        let reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
 
-    /// The SQS transport sends to the queue: it needs neither cloud-api's URL
-    /// nor its usage token, but the identity of the report is still required.
-    /// The HTTP transport keeps requiring the token.
-    #[test]
-    fn the_sqs_transport_reports_without_cloud_api_url_or_usage_token() {
-        use crate::usage_report::{
-            SqsSettings, UsageReportDelivery, UsageReportPolicy, UsageReportTransport,
-        };
-        let sqs = UsageReportDelivery::for_transport(
-            UsageReportPolicy::default(),
-            &UsageReportTransport::Sqs(SqsSettings {
-                queue_url: "https://sqs.example/123/usage".to_string(),
-                region: "us-east-1".to_string(),
-                endpoint: None,
-                credentials_url: "http://127.0.0.1:9".to_string(),
-            }),
-        );
-        let mut queued = reporter_with(None, Some("org"), Some("ws"), Some("key"));
-        queued.cloud_api_url = None;
-        queued.delivery = sqs;
-        assert!(queued.can_use_service_token_path());
-
-        let mut without_identity = queued.clone();
-        without_identity.org_id = None;
-        assert!(!without_identity.can_use_service_token_path());
-
-        let http = reporter_with(None, Some("org"), Some("ws"), Some("key"));
-        assert!(http.delivery.is_http());
-        assert!(!http.can_use_service_token_path());
-    }
-
-    #[test]
-    fn complete_usage_body_adds_identity_and_the_configured_discount() {
-        let usage = || {
-            build_usage_body(
-                &UsageType::ChatCompletion,
-                &serde_json::json!({"usage": {"prompt_tokens": 12, "completion_tokens": 7}}),
-                "test-model",
-                "chatcmpl-1",
-            )
-            .unwrap()
-        };
-        let mut reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
-
-        // No discount configured: identity only, no `discount_to_user` at all.
-        let mut body = usage();
         complete_usage_body(&reporter, &mut body).unwrap();
         assert_eq!(body["organization_id"], "org");
         assert_eq!(body["workspace_id"], "ws");
         assert_eq!(body["api_key_id"], "key");
         assert!(body.get("discount_to_user").is_none(), "{body}");
-
-        // Configured: a top-level JSON number next to the identity, and the
-        // usage itself untouched (cloud-api applies it after pricing).
-        reporter.discount_to_user = Some(0.15);
-        let mut body = usage();
-        complete_usage_body(&reporter, &mut body).unwrap();
-        assert_eq!(body["organization_id"], "org");
-        assert_eq!(body["workspace_id"], "ws");
-        assert_eq!(body["api_key_id"], "key");
-        assert!(body["discount_to_user"].is_f64(), "{body}");
-        assert_eq!(body["discount_to_user"].as_f64(), Some(0.15));
         assert_eq!(body["input_tokens"], 12);
         assert_eq!(body["output_tokens"], 7);
         assert_eq!(body["id"], "chatcmpl-1");
-        assert!(
-            serde_json::to_string(&body)
-                .unwrap()
-                .contains(r#""discount_to_user":0.15"#),
-            "{body}"
-        );
     }
 
     #[test]
     fn complete_usage_body_refuses_a_body_that_is_not_an_object() {
-        let mut reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
-        reporter.discount_to_user = Some(0.15);
+        let reporter = reporter_with(Some("tok"), Some("org"), Some("ws"), Some("key"));
         for (mut body, kind) in [
             (serde_json::Value::Null, "null"),
             (serde_json::json!(true), "bool"),
@@ -5296,17 +4417,9 @@ mod tests {
             UsageReportOutcome::InvalidBody,
             UsageReportOutcome::MissingBillableUsage,
             UsageReportOutcome::MissingResponseId,
-            UsageReportOutcome::QueueFull,
-            UsageReportOutcome::DeadlineExceeded,
-            UsageReportOutcome::SqsThrottled,
-            UsageReportOutcome::SqsDenied,
-            UsageReportOutcome::SqsInvalid,
-            UsageReportOutcome::Sqs5xx,
-            UsageReportOutcome::SqsCredentials,
-            UsageReportOutcome::SqsUnknown,
         ]
         .map(UsageReportOutcome::as_label);
-        assert_eq!(labels.len(), 20);
+        assert_eq!(labels.len(), 12);
         assert!(labels.iter().all(|label| !label.is_empty()));
     }
 
@@ -5431,68 +4544,6 @@ mod tests {
         }
     }
 
-    /// The election has to be decided by the channel, not by the timer: a
-    /// verdict handed over before the close is served, anything later is not.
-    #[test]
-    fn a_verdict_sent_before_the_deadline_election_wins_it() {
-        let (start_tx, mut start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
-        let refused = std::sync::atomic::AtomicBool::new(false);
-        start_tx.send(Ok(())).expect("the receiver is alive");
-
-        assert!(matches!(
-            elect_over_deadline(&mut start_rx, &refused),
-            Some(Ok(()))
-        ));
-        // The flag is set eagerly; the task only acts on it when its hand-off
-        // failed, which this one did not.
-        assert!(refused.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn a_refused_deadline_election_fails_every_later_hand_off() {
-        let (start_tx, mut start_rx) = tokio::sync::oneshot::channel::<Result<(), AppError>>();
-        let refused = std::sync::atomic::AtomicBool::new(false);
-
-        assert!(elect_over_deadline(&mut start_rx, &refused).is_none());
-        // Whatever the task does next it cannot deliver a verdict, and the
-        // failure is exactly where it reads the refusal.
-        assert!(start_tx.send(Ok(())).is_err());
-        assert!(refused.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn first_token_deadline_refusal_is_a_counted_429() {
-        let deadline = FirstTokenDeadline {
-            started_at: std::time::Instant::now(),
-            budget: std::time::Duration::from_millis(8_500),
-            estimated_tokens: 1_234,
-            retry_after_secs: 2,
-            model: None,
-        };
-        assert!(deadline.remaining().is_some());
-
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let handle = recorder.handle();
-        let refusal = metrics::with_local_recorder(&recorder, || deadline.refusal());
-        assert!(
-            handle
-                .render()
-                .contains("first_token_deadline_refusals_total 1"),
-            "{}",
-            handle.render()
-        );
-
-        let response = axum::response::IntoResponse::into_response(refusal);
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()),
-            Some("2")
-        );
-    }
-
     #[test]
     fn test_build_usage_body_privacy_classify_sums_nested_input_tokens() {
         let resp = serde_json::json!({
@@ -5559,8 +4610,6 @@ mod tests {
             cache,
             id_prefix: "test".to_string(),
             model_name: "test-model".to_string(),
-            model_label: None,
-            model_request: None,
             usage_reporter: None,
             usage_type: UsageType::default(),
             request_hash: None,
@@ -5570,16 +4619,11 @@ mod tests {
             replay_enc: None,
             backend_guard: None,
             stream_idle_timeout_secs: 0,
-            sse_keepalive_secs: 0,
             map_queue_full_to_429: false,
-            stream_error_peek_ms: 0,
-            stream_commit_ms: 0,
             response_shape: ResponseShape::default(),
             tracing_ids: None,
             upstream_data_parallel_rank: None,
-            admission: None,
             connect_failover: None,
-            first_token_deadline: None,
         }
     }
 
@@ -5859,49 +4903,18 @@ mod tests {
 
     #[tokio::test]
     async fn direct_usage_is_submitted_only_after_response_construction() {
-        use crate::usage_report::{
-            AttemptLog, Job, Refused, SendOutcome, TransportKind, UsageReportDelivery, UsageSender,
-        };
-        use futures_util::future::BoxFuture;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cloud_api = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/v1/internal/usage"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&cloud_api)
+            .await;
+        let reports = || async { cloud_api.received_requests().await.unwrap().len() };
+        // Long enough for a submitted report to reach the mock.
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(200));
 
-        struct CountPrepared(Arc<AtomicUsize>);
-
-        impl UsageSender for CountPrepared {
-            fn kind(&self) -> TransportKind {
-                TransportKind::Http
-            }
-
-            fn prepare(&self, _job: &mut Job) -> Result<(), Refused> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-
-            fn send<'a>(
-                &'a self,
-                _job: &'a Job,
-                _timeout: std::time::Duration,
-            ) -> BoxFuture<'a, (SendOutcome, AttemptLog)> {
-                Box::pin(async {
-                    (
-                        SendOutcome::Accepted,
-                        AttemptLog {
-                            answer: Ok(reqwest::StatusCode::OK),
-                            outcome: UsageReportOutcome::Accepted,
-                            duration: std::time::Duration::ZERO,
-                        },
-                    )
-                })
-            }
-        }
-
-        let prepared = Arc::new(AtomicUsize::new(0));
         let mut reporter =
             reporter_with(Some("token"), Some("org"), Some("workspace"), Some("key"));
-        reporter.delivery = UsageReportDelivery::with_sender(
-            Default::default(),
-            Arc::new(CountPrepared(prepared.clone())),
-        );
+        reporter.cloud_api_url = cloud_api.uri();
         let body = br#"{"id":"resp-test","usage":{"prompt_tokens":2,"completion_tokens":1}}"#;
         let request_sha256 = hex::encode(Sha256::digest(b"synthetic request"));
 
@@ -5913,7 +4926,8 @@ mod tests {
         let result =
             sign_and_cache_json_response(body, &request_sha256, opts, StatusCode::OK, None).await;
         assert!(matches!(result, Err(AppError::BadRequest(_))));
-        assert_eq!(prepared.load(Ordering::SeqCst), 0);
+        settle().await;
+        assert_eq!(reports().await, 0);
 
         let mut opts = test_proxy_opts();
         opts.usage_reporter = Some(reporter);
@@ -5923,23 +4937,21 @@ mod tests {
                 .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("inference-id").is_some());
-        assert_eq!(prepared.load(Ordering::SeqCst), 1);
+        settle().await;
+        assert_eq!(reports().await, 1);
     }
 
-    /// A client that is gone before the upstream answers is a disconnect, in
-    /// list mode too: an upstream failure that then arrives for it is not a
-    /// failed stream of its model.
+    /// An upstream failure for a client that is already gone has no status
+    /// left to carry it: it is counted as a late error.
     #[tokio::test]
-    async fn an_upstream_failure_for_a_client_that_already_left_is_not_a_stream_error() {
+    async fn an_upstream_failure_for_a_client_that_already_left_is_a_late_error() {
         use std::future::Future;
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
 
-        let mut opts = test_proxy_opts();
-        opts.model_request =
-            crate::model_metrics::ModelRequest::of(Some("org/model-a"), "/v1/chat/completions");
+        let opts = test_proxy_opts();
         let client = reqwest::Client::new();
         // Not a URL, so the upstream attempt fails the first time it is
         // polled: nothing here depends on a socket or on timing.
@@ -5969,11 +4981,6 @@ mod tests {
         }
         let rendered = handle.render();
         assert!(rendered.contains(late_error), "{rendered}");
-        // ... and not a stream error of the model: nobody was sent a 200.
-        assert!(
-            !rendered.contains("inference_proxy_model_stream_errors_total"),
-            "{rendered}"
-        );
     }
 
     /// Verifies that the streaming task exits promptly when the client disconnects
@@ -7766,186 +6773,5 @@ data: [DONE]
         let mut tool = SseParser::new();
         tool.process_chunk(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\"}}]}}]}\n\n");
         assert!(tool.seen_generation_output);
-    }
-
-    /// The engine's SSE headers only arrive once it has something to say, so
-    /// the admission clock has to start when the request goes out. Otherwise
-    /// the queueing and prefill wait — the thing the lane watches for — is
-    /// measured as a few milliseconds.
-    #[tokio::test]
-    async fn ttft_clock_starts_when_the_request_goes_out_not_when_headers_arrive() {
-        use axum::routing::post;
-
-        let delay = std::time::Duration::from_millis(300);
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            post(move || async move {
-                tokio::time::sleep(delay).await;
-                axum::response::Response::builder()
-                    .status(200)
-                    .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from("data: [DONE]\n\n"))
-                    .unwrap()
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let controller = Arc::new(crate::admission::AdmissionController::new(
-            Some(crate::admission::AdmissionConfig {
-                max_inflight: 4,
-                tier_borrowing: false,
-                long_max_inflight_per_host: 0,
-                long_reserved_inflight: 0,
-                start_inflight: 4,
-                ramp_step: 1,
-                ramp_interval: std::time::Duration::from_secs(60),
-                ttft_p95_max: Some(std::time::Duration::from_secs(30)),
-                backpressure_ttl: std::time::Duration::from_secs(10),
-                queue_saturated_at: 1,
-                retry_after: std::time::Duration::from_secs(2),
-            }),
-            1,
-            Arc::new(crate::engine_load::EngineLoad::disabled()),
-        ));
-        let pool = crate::backend_pool::BackendPool::new(vec![format!("http://{addr}")]);
-        let mut opts = test_proxy_opts();
-        opts.admission = controller.try_admit(&pool, None).unwrap();
-
-        let mut url = format!("http://{addr}/v1/chat/completions");
-        let response = send_upstream(
-            &reqwest::Client::new(),
-            &mut url,
-            Bytes::from_static(b"{}"),
-            &mut opts,
-            "streaming",
-        )
-        .await
-        .unwrap();
-        assert!(response.status().is_success());
-
-        let permit = opts.admission.as_ref().expect("admission is enabled");
-        let waited = permit
-            .dispatched_at()
-            .expect("the request was dispatched")
-            .elapsed();
-        assert!(
-            waited >= delay,
-            "the clock must already cover the engine's silence, got {waited:?}"
-        );
-        server.abort();
-    }
-
-    fn overload_controller() -> Arc<crate::admission::AdmissionController> {
-        Arc::new(crate::admission::AdmissionController::new(
-            Some(crate::admission::AdmissionConfig {
-                max_inflight: 8,
-                tier_borrowing: false,
-                long_max_inflight_per_host: 0,
-                long_reserved_inflight: 0,
-                start_inflight: 8,
-                ramp_step: 1,
-                ramp_interval: std::time::Duration::from_secs(60),
-                ttft_p95_max: None,
-                backpressure_ttl: std::time::Duration::from_secs(10),
-                queue_saturated_at: 1,
-                retry_after: std::time::Duration::from_secs(2),
-            }),
-            2,
-            Arc::new(crate::engine_load::EngineLoad::disabled()),
-        ))
-    }
-
-    /// What a CVM proxy that is full answers with, as the gateway parses it.
-    async fn overloaded_error_type() -> String {
-        use axum::response::IntoResponse;
-        let response = AppError::Overloaded {
-            reason: "budget",
-            retry_after_secs: 2,
-        }
-        .into_response();
-        assert_eq!(response.status(), 429);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        parse_upstream_error(&body).expect("parses").error_type
-    }
-
-    #[tokio::test]
-    async fn only_a_429_of_type_overloaded_sets_backpressure() {
-        let error_type = overloaded_error_type().await;
-        assert_eq!(error_type, "overloaded");
-        let pool =
-            crate::backend_pool::BackendPool::new(vec!["http://b0".into(), "http://b1".into()]);
-        for (status, error_type, saturated) in [
-            (Some(429), Some("overloaded"), true),
-            (Some(429), Some("rate_limited"), false),
-            (Some(429), Some("unknown"), false),
-            (Some(429), None, false),
-            (Some(503), Some("overloaded"), false),
-            (None, Some("overloaded"), false),
-            (None, None, false),
-        ] {
-            let controller = overload_controller();
-            let permit = controller.try_admit(&pool, None).unwrap().unwrap();
-            permit.attach_backend(1);
-            note_engine_error(
-                Some(&permit),
-                Some("The endpoint is at capacity. Please retry later."),
-                status,
-                error_type,
-            );
-            assert_eq!(
-                controller.backend_saturated(1),
-                saturated,
-                "{status:?} {error_type:?}"
-            );
-            assert!(!controller.backend_saturated(0));
-        }
-    }
-
-    #[test]
-    fn selection_steers_around_a_backpressured_host_while_others_have_room() {
-        let pool =
-            crate::backend_pool::BackendPool::new(vec!["http://b0".into(), "http://b1".into()]);
-        let controller = overload_controller();
-        let held = controller.try_admit(&pool, None).unwrap().unwrap();
-        held.attach_backend(1);
-        note_engine_error(Some(&held), None, Some(429), Some("overloaded"));
-        // Host 0 is busier, host 1 is backpressured: the one with room wins.
-        pool.backends()[0]
-            .lane_conns
-            .store(3, std::sync::atomic::Ordering::Relaxed);
-        pool.backends()[0]
-            .active_conns
-            .store(3, std::sync::atomic::Ordering::Relaxed);
-        let permit = controller.try_admit(&pool, None).unwrap().unwrap();
-        let avoid = |index: usize| permit.backend_saturated(index);
-        let engine = |_: usize| None;
-        let policy = crate::backend_pool::Policy {
-            max_conns: Some(4),
-            max_conns_by_backend: None,
-            requested_tier: None,
-            avoid: &avoid,
-            engine: &engine,
-            tier: None,
-            hold_pin_at_limit: false,
-        };
-        let picked = pool
-            .select_with_preference_bounded(None, 0, &policy)
-            .expect("a host has room");
-        assert_eq!(picked.index, 0);
-        drop(picked);
-        // Bounded placement skips an avoided host outright: with host 0 full
-        // too there is no pick (the caller answers with a host-share refusal).
-        pool.backends()[0]
-            .lane_conns
-            .store(4, std::sync::atomic::Ordering::Relaxed);
-        assert!(pool
-            .select_with_preference_bounded(None, 0, &policy)
-            .is_none());
     }
 }

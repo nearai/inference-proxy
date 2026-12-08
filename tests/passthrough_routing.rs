@@ -3,7 +3,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod common;
@@ -87,11 +87,10 @@ async fn response_json(response: axum::response::Response) -> serde_json::Value 
 }
 
 #[tokio::test]
-async fn pool_passthrough_uses_backend_client_and_bearer() {
+async fn pool_passthrough_reaches_the_pool_without_authorization() {
     let pool = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/rerank"))
-        .and(header("authorization", "Bearer backend-secret"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "rerank-pool",
             "results": []
@@ -99,22 +98,19 @@ async fn pool_passthrough_uses_backend_client_and_bearer() {
         .expect(1)
         .mount(&pool)
         .await;
-    let app = build_test_app(
-        &pool.uri(),
-        TestAppOptions {
-            backend_token: Some("backend-secret".to_string()),
-            ..Default::default()
-        },
-    );
+    let app = build_test_app(&pool.uri(), TestAppOptions::default());
 
     let response = app.oneshot(rerank_request()).await.unwrap();
 
     assert_eq!(response_json(response).await["id"], "rerank-pool");
+    let requests = pool.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].headers.get("authorization").is_none());
     pool.verify().await;
 }
 
 #[tokio::test]
-async fn override_passthrough_uses_plain_client_without_backend_bearer() {
+async fn override_passthrough_reaches_the_override_without_authorization() {
     let pool = MockServer::start().await;
     let override_server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -129,7 +125,6 @@ async fn override_passthrough_uses_plain_client_without_backend_bearer() {
     let app = build_test_app(
         &pool.uri(),
         TestAppOptions {
-            backend_token: Some("backend-secret".to_string()),
             rerank_url_override: Some(format!("{}/custom/rerank", override_server.uri())),
             ..Default::default()
         },
@@ -145,12 +140,11 @@ async fn override_passthrough_uses_plain_client_without_backend_bearer() {
 }
 
 #[tokio::test]
-async fn pool_multipart_passthrough_uses_backend_client_and_bearer() {
+async fn pool_multipart_passthrough_reaches_the_pool_without_authorization() {
     let pool = MockServer::start().await;
     for case in MULTIPART_CASES {
         Mock::given(method("POST"))
             .and(path(case.pool_path))
-            .and(header("authorization", "Bearer backend-secret"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"id": case.response_id})),
@@ -159,13 +153,7 @@ async fn pool_multipart_passthrough_uses_backend_client_and_bearer() {
             .mount(&pool)
             .await;
     }
-    let app = build_test_app(
-        &pool.uri(),
-        TestAppOptions {
-            backend_token: Some("backend-secret".to_string()),
-            ..Default::default()
-        },
-    );
+    let app = build_test_app(&pool.uri(), TestAppOptions::default());
 
     for case in MULTIPART_CASES {
         let response = app
@@ -179,11 +167,16 @@ async fn pool_multipart_passthrough_uses_backend_client_and_bearer() {
             .unwrap();
         assert_eq!(response_json(response).await["id"], case.response_id);
     }
+    let requests = pool.received_requests().await.unwrap();
+    assert_eq!(requests.len(), MULTIPART_CASES.len());
+    for request in requests {
+        assert!(request.headers.get("authorization").is_none());
+    }
     pool.verify().await;
 }
 
 #[tokio::test]
-async fn override_multipart_passthrough_uses_plain_client_without_backend_bearer() {
+async fn override_multipart_passthrough_reaches_the_override_without_authorization() {
     let pool = MockServer::start().await;
     let overrides = MockServer::start().await;
     for case in MULTIPART_CASES {
@@ -200,7 +193,6 @@ async fn override_multipart_passthrough_uses_plain_client_without_backend_bearer
     let app = build_test_app(
         &pool.uri(),
         TestAppOptions {
-            backend_token: Some("backend-secret".to_string()),
             images_edits_url_override: Some(format!(
                 "{}{}",
                 overrides.uri(),

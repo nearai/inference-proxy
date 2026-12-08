@@ -43,10 +43,9 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    /// `base_urls` is in backend-pool order (base backends first, then
-    /// long-context); slot index `i` becomes `ReplicaState.index == i as u32`.
-    /// Reads are bounded by 4/5 of `interval` so a tick never overruns its
-    /// slot.
+    /// `base_urls` is in backend-pool order; slot index `i` becomes
+    /// `ReplicaState.index == i as u32`. Reads are bounded by 4/5 of
+    /// `interval` so a tick never overruns its slot.
     pub fn new(
         host_id: String,
         key: Arc<ReportKey>,

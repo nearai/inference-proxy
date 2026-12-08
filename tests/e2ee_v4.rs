@@ -2798,7 +2798,7 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         ),
         (
             ephemeral_without_algo,
-            &ephemeral.signing_public_key,
+            &ecdsa.signing_public_key,
             Some("ephemeral"),
         ),
         (default_response, &default.ed25519.signing_public_key, None),

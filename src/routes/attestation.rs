@@ -33,12 +33,7 @@ pub async fn attestation_report(
                 .to_string(),
         ));
     }
-    let fallback_algo = if query.key_mode.is_some() {
-        "ed25519"
-    } else {
-        "ecdsa"
-    };
-    let signing_algo = query.signing_algo.as_deref().unwrap_or(fallback_algo);
+    let signing_algo = query.signing_algo.as_deref().unwrap_or("ecdsa");
 
     let algo = match signing_algo {
         "ecdsa" => EncryptionAlgo::Ecdsa,

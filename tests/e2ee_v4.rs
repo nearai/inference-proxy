@@ -2819,12 +2819,23 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         assert_eq!(report["all_attestations"][0]["key_mode"].as_str(), mode);
     }
 
+    for mode in ["", "key_mode=ephemeral&"] {
+        for algo in ["ecdsa", "ed25519"] {
+            let query = format!("{mode}signing_algo={algo}&include_tls_fingerprint=true");
+            let response = app.clone().oneshot(request(&query)).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+
+            assert_eq!(error["error"]["type"], "tls_fingerprint_unavailable");
+        }
+    }
+
     let denied = [
-        (
-            &app,
-            "key_mode=ephemeral&include_tls_fingerprint=true",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
         (
             &disabled,
             "key_mode=ephemeral",

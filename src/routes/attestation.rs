@@ -100,8 +100,8 @@ pub async fn attestation_report(
     } else {
         None
     };
-    if query.key_mode.is_some() && include_tls && tls_fp_snapshot.is_none() {
-        return Err(AppError::EphemeralModelKeyUnavailable);
+    if include_tls && tls_fp_snapshot.is_none() {
+        return Err(AppError::TlsFingerprintUnavailable);
     }
 
     let compose = state

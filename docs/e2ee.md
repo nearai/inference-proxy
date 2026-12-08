@@ -58,6 +58,10 @@ signing_identity = 32 raw bytes of the Ed25519 public key
                  | 20 raw bytes of the ECDSA address
 ```
 
+When `include_tls_fingerprint=true`, an unavailable TLS fingerprint returns
+HTTP 503 with error type `tls_fingerprint_unavailable` in either key mode.
+The server does not return an unbound report in place of the requested TLS binding.
+
 The quote does not independently prove the key mode or bind the model ID.
 For ECDSA, validate the supplied secp256k1 public key and require its derived
 address to equal the attested identity before using it for encryption or

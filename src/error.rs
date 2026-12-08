@@ -32,6 +32,9 @@ pub enum AppError {
     #[error("Ephemeral model keys are unavailable on this instance")]
     EphemeralModelKeyUnavailable,
 
+    #[error("TLS fingerprint is unavailable for the requested attestation binding")]
+    TlsFingerprintUnavailable,
+
     /// A request field outside the bounds the proxy forwards
     /// (`request_guard.rs`): OpenAI's 400 shape with `param` set. The message
     /// never echoes the caller's value.
@@ -177,6 +180,7 @@ impl AppError {
             | Self::E2eeReplay
             | Self::StaleModelKey { .. }
             | Self::EphemeralModelKeyUnavailable
+            | Self::TlsFingerprintUnavailable
             | Self::NotFound(_)
             | Self::Internal(_) => false,
         }
@@ -315,6 +319,11 @@ impl IntoResponse for AppError {
                 });
                 return (StatusCode::CONFLICT, axum::Json(body)).into_response();
             }
+            AppError::TlsFingerprintUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                self.to_string(),
+                "tls_fingerprint_unavailable",
+            ),
             AppError::EphemeralModelKeyUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 self.to_string(),

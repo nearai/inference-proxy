@@ -16,8 +16,7 @@
 //! A request whose `request completed` line was written gets no extra line, so
 //! successful inference adds no volume. A streamed chat or text completion
 //! logs its completion line from its own task, possibly after a client that
-//! left on the last chunk dropped the body, and a decision batch does after a
-//! client that left before the response. Their cancel line therefore waits
+//! left on the last chunk dropped the body; its cancel line therefore waits
 //! until every holder of the record is done, and is dropped if the completion
 //! line came. Health, metrics, version and model-list
 //! routes, and unmatched paths, never log here. The guard also owns the
@@ -382,18 +381,12 @@ impl Drop for RequestGuard {
         metrics::gauge!("active_connections").decrement(1);
         let outcome = self.outcome();
         // A streamed completion is logged by a task that can still be signing
-        // after a client left on the last chunk, and a decision batch by one
-        // that goes on without its client. Leave that cancel to the record,
-        // which writes it once every holder is done and only if no completion
-        // line came.
-        let late_completion_possible = outcome.end == BodyEnd::Pending
-            && self
-                .record
-                .route()
-                .is_some_and(|route| match outcome.status {
-                    Some(status) => status < 400 && completes_asynchronously(route),
-                    None => route == crate::routes::ROUTE_DECIDE_BATCH,
-                });
+        // after a client left on the last chunk. Leave that cancel to the
+        // record, which writes it once every holder is done and only if no
+        // completion line came.
+        let late_completion_possible = matches!(outcome.status, Some(status) if status < 400)
+            && outcome.end == BodyEnd::Pending
+            && self.record.route().is_some_and(completes_asynchronously);
         if late_completion_possible {
             self.record.defer(outcome);
         } else {
@@ -886,7 +879,6 @@ mod tests {
         for route in [
             ROUTE_CHAT_COMPLETIONS,
             ROUTE_COMPLETIONS,
-            ROUTE_DECIDE_BATCH,
             ROUTE_PRIVACY_CLASSIFY,
             ROUTE_EMBEDDINGS,
             ROUTE_RERANK,

@@ -476,8 +476,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
-    /// A key in constant use (the gateway's case) still expires on time: its
-    /// slot never goes idle, so this is the acceptance's own deadline.
+    /// A key in constant use still expires on time: its slot never goes idle,
+    /// so this is the acceptance's own deadline.
     #[tokio::test]
     async fn an_active_key_is_rechecked_at_its_deadline() {
         let cache = ApiKeyCache::accepting_for(Duration::from_millis(200));

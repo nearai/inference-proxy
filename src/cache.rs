@@ -72,7 +72,8 @@ pub struct ChatCache {
 impl ChatCache {
     pub fn new(model_name: &str, ttl_secs: u64) -> Self {
         let inner = Cache::builder()
-            .max_capacity(10_000)
+            .max_capacity(20_000)
+            .eviction_policy(moka::policy::EvictionPolicy::lru())
             .time_to_live(Duration::from_secs(ttl_secs))
             .build();
 

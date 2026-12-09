@@ -156,6 +156,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
     ]));
 
     let state = AppState {
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),

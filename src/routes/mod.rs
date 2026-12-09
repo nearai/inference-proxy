@@ -172,7 +172,16 @@ pub const POST_ROUTES: &[PostRoute] = &[
 
 fn with_post_routes(mut router: Router<AppState>) -> Router<AppState> {
     for route in POST_ROUTES {
-        router = router.route(route.path, (route.handler)());
+        let handler = (route.handler)();
+        let handler = if crate::ephemeral_keys::supported_path(route.path) {
+            handler
+        } else {
+            handler.layer(axum::middleware::from_fn(
+                crate::ephemeral_keys::reject_unsupported_mode,
+            ))
+        };
+
+        router = router.route(route.path, handler);
     }
     router
 }

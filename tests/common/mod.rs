@@ -13,6 +13,9 @@ pub(crate) struct TestAppOptions {
     pub(crate) rerank_url_override: Option<String>,
     pub(crate) rerank_limiter: Option<Arc<rerank_limit::RerankLimiter>>,
     pub(crate) min_e2ee_version: Option<u8>,
+    pub(crate) ephemeral_signer: Option<signing::EphemeralSigner>,
+    pub(crate) ephemeral_signers: Option<signing::EphemeralSigners>,
+    pub(crate) attestation_cache: Option<Arc<vllm_proxy_rs::attestation::AttestationCache>>,
     pub(crate) web_context_search_url: Option<String>,
     pub(crate) web_context_search_api_key: Option<String>,
 }
@@ -143,12 +146,24 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
     ]));
 
     let state = AppState {
+        ephemeral_signers: options.ephemeral_signers.or_else(|| {
+            options.ephemeral_signer.map(|signer| {
+                let mut signers = signing::EphemeralSigners::generate();
+                match signer {
+                    signing::EphemeralSigner::Ed25519(key) => signers.ed25519 = key,
+                    signing::EphemeralSigner::Ecdsa(key) => signers.ecdsa = key,
+                }
+                signers
+            })
+        }),
         api_key_cache: Default::default(),
         rerank_limiter: options.rerank_limiter.unwrap_or_default(),
         config: Arc::new(config),
         signing: Arc::new(signing_pair),
         cache: Arc::new(chat_cache),
-        attestation_cache: Arc::new(vllm_proxy_rs::attestation::AttestationCache::new(300)),
+        attestation_cache: options
+            .attestation_cache
+            .unwrap_or_else(|| Arc::new(vllm_proxy_rs::attestation::AttestationCache::new(300))),
         http_client,
         metrics_handle,
         tls_cert_fingerprint: Arc::new(

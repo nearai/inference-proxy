@@ -141,6 +141,7 @@ fn build_test_app(mock_url: &str) -> axum::Router {
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),
@@ -267,6 +268,7 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
     // Pre-populate cache
     let report = types::AttestationReport {
+        key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890".to_string(),
         signing_algo: "ecdsa".to_string(),
@@ -305,6 +307,7 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
 fn bench_attestation_report_serialization(c: &mut Criterion) {
     let report = types::AttestationReport {
+        key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890abcdef1234567890abcdef12".to_string(),
         signing_algo: "ecdsa".to_string(),

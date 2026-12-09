@@ -46,26 +46,33 @@ without environment-variable configuration.
 Request `GET /v1/attestation/report` with `key_mode=ephemeral`,
 `signing_algo=ed25519` or `signing_algo=ecdsa`, and a fresh 32-byte hex nonce. Verify the quote and
 expected measurements before encrypting to the returned signer. An ephemeral
-report has `key_mode: ephemeral` in JSON. Key mode is selected by the request;
-the quote authenticates the signing identity using the same 64-byte layout as
-default mode:
+report has `key_mode: ephemeral` in JSON. Verify the following dedicated
+64-byte binding using the requested mode, algorithm, canonical model and nonce:
 
 ```text
-without TLS: signing_identity || zero padding to 32 bytes || caller_nonce_32
-with TLS:    SHA-256(signing_identity || raw_tls_spki_sha256_32) || caller_nonce_32
+domain = UTF8("nearai-ephemeral-ed25519-model-key-v1") || 0x00
+       | UTF8("nearai-ephemeral-ecdsa-model-key-v1") || 0x00
 
-signing_identity = 32 raw bytes of the Ed25519 public key
-                 | 20 raw bytes of the ECDSA address
+report_data = SHA-256(domain || canonical_public_key
+                     || model_utf8_length_u32be || model_utf8
+                     || tls_binding) || caller_nonce_32
+
+tls_binding = 0x00 | 0x01 || raw_tls_spki_sha256_32
 ```
+
+The canonical public key is 32 raw Ed25519 bytes or 64 raw secp256k1 `X || Y`
+bytes without the `0x04` prefix. Length is the UTF-8 byte length of the exact
+configured model ID, encoded as four big-endian bytes. Do not normalize model
+names or hash hexadecimal key text. For ECDSA, also validate the key and check
+that its derived address matches the reported receipt signing address.
 
 When `include_tls_fingerprint=true`, an unavailable TLS fingerprint returns
 HTTP 503 with error type `tls_fingerprint_unavailable` in either key mode.
-The server does not return an unbound report in place of the requested TLS binding.
-
-The quote does not independently prove the key mode or bind the model ID.
-For ECDSA, validate the supplied secp256k1 public key and require its derived
-address to equal the attested identity before using it for encryption or
-receipt verification.
+The fingerprint is the SHA-256 of the certificate SPKI. Compare it with the
+observed peer when verifying a direct TLS connection. An ephemeral verifier
+must not fall back to the default report-data layout on a mismatch.
+Default/KMS and OHTTP bootstrap evidence retain their existing contracts.
+Key lifecycle guarantees depend on the approved measured implementation.
 
 For a request, use the canonical model ID, send `X-Key-Mode: ephemeral`, and
 pin the hex-encoded canonical public key in `X-Model-Pub-Key`, in addition

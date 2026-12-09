@@ -2544,6 +2544,7 @@ async fn ephemeral_key_mode_rejects_invalid_or_retired_keys_before_inference() {
     let stale = app.clone().oneshot(rejected_request).await.unwrap();
 
     assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.headers()["x-should-retry"], "false");
     let bytes = axum::body::to_bytes(stale.into_body(), 8192).await.unwrap();
     let error: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(error["error"]["code"], "stale_model_key");

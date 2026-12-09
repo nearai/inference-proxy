@@ -517,6 +517,7 @@ pub fn spawn_cache_refresh_task(
     cache: Arc<AttestationCache>,
     model_name: String,
     signing: Arc<crate::signing::SigningPair>,
+    ephemeral_signers: Option<crate::signing::EphemeralSigners>,
     gpu_no_hw_mode: bool,
     tls_cert_tracker: Arc<TlsCertTracker>,
     refresh_interval_secs: u64,
@@ -559,51 +560,38 @@ pub fn spawn_cache_refresh_task(
                     _ => unreachable!(),
                 };
 
-                // Refresh without TLS fingerprint (most common).
-                // GPU evidence serialization is handled by the worker Mutex.
-                let delegate_ctx = delegate_refresh.as_ref().map(|d| DelegateContext {
-                    config: &d.config,
-                    http_client: &d.http_client,
-                });
-                match generate_attestation_inner(
-                    AttestationParams {
-                        model_name: &model_name,
-                        signing_address: &signing_address,
-                        signing_algo: algo,
-                        signing_public_key: &signing_public_key,
-                        signing_address_bytes: &signing_address_bytes,
-                        key_mode: None,
-                        nonce: None,
-                        gpu_no_hw_mode,
-                        tls_cert_fingerprint: None,
-                    },
-                    rand::random(),
-                    Some(&cache),
-                    delegate_ctx.as_ref(),
-                )
-                .await
-                {
-                    Ok(report) => {
-                        cache
-                            .set(
-                                algo,
-                                false,
-                                report,
-                                cm_attestation.clone(),
-                                ohttp_attestation_ed25519.clone(),
-                            )
-                            .await;
-                        info!(algo, "Background attestation cache refresh succeeded");
-                    }
-                    Err(e) => {
-                        warn!(algo, error = %e, "Background attestation cache refresh failed");
-                    }
+                let mut identities = vec![(
+                    None,
+                    signing_address,
+                    signing_address_bytes,
+                    signing_public_key,
+                )];
+                if let Some(signers) = &ephemeral_signers {
+                    let algorithm = if *algo == "ecdsa" {
+                        crate::encryption::EncryptionAlgo::Ecdsa
+                    } else {
+                        crate::encryption::EncryptionAlgo::Ed25519
+                    };
+                    let signer = signers.signer(algorithm);
+                    let (address, bytes, key) = signer.identity();
+                    identities.push((
+                        Some(crate::types::ModelKeyMode::Ephemeral),
+                        address.to_owned(),
+                        bytes.to_vec(),
+                        key.to_owned(),
+                    ));
                 }
+                for (key_mode, signing_address, signing_address_bytes, signing_public_key) in
+                    identities
+                {
+                    let ohttp = if key_mode.is_none() {
+                        ohttp_attestation_ed25519.clone()
+                    } else {
+                        None
+                    };
 
-                // Also refresh with TLS fingerprint if configured. Read the
-                // current value through the tracker — it may have just been
-                // updated by `refresh_if_changed` above.
-                if let Some(ref fp) = tls_cert_tracker.current() {
+                    // Refresh without TLS fingerprint (most common).
+                    // GPU evidence serialization is handled by the worker Mutex.
                     let delegate_ctx = delegate_refresh.as_ref().map(|d| DelegateContext {
                         config: &d.config,
                         http_client: &d.http_client,
@@ -615,10 +603,10 @@ pub fn spawn_cache_refresh_task(
                             signing_algo: algo,
                             signing_public_key: &signing_public_key,
                             signing_address_bytes: &signing_address_bytes,
-                            key_mode: None,
+                            key_mode,
                             nonce: None,
                             gpu_no_hw_mode,
-                            tls_cert_fingerprint: Some(fp.as_str()),
+                            tls_cert_fingerprint: None,
                         },
                         rand::random(),
                         Some(&cache),
@@ -628,17 +616,49 @@ pub fn spawn_cache_refresh_task(
                     {
                         Ok(report) => {
                             cache
-                                .set(
-                                    algo,
-                                    true,
-                                    report,
-                                    cm_attestation.clone(),
-                                    ohttp_attestation_ed25519.clone(),
-                                )
+                                .set(algo, false, report, cm_attestation.clone(), ohttp.clone())
                                 .await;
+                            info!(algo, "Background attestation cache refresh succeeded");
                         }
                         Err(e) => {
-                            warn!(algo, error = %e, "Background attestation cache refresh (with TLS) failed");
+                            warn!(algo, error = %e, "Background attestation cache refresh failed");
+                        }
+                    }
+
+                    // Also refresh with TLS fingerprint if configured. Read the
+                    // current value through the tracker — it may have just been
+                    // updated by `refresh_if_changed` above.
+                    if let Some(ref fp) = tls_cert_tracker.current() {
+                        let delegate_ctx = delegate_refresh.as_ref().map(|d| DelegateContext {
+                            config: &d.config,
+                            http_client: &d.http_client,
+                        });
+                        match generate_attestation_inner(
+                            AttestationParams {
+                                model_name: &model_name,
+                                signing_address: &signing_address,
+                                signing_algo: algo,
+                                signing_public_key: &signing_public_key,
+                                signing_address_bytes: &signing_address_bytes,
+                                key_mode,
+                                nonce: None,
+                                gpu_no_hw_mode,
+                                tls_cert_fingerprint: Some(fp.as_str()),
+                            },
+                            rand::random(),
+                            Some(&cache),
+                            delegate_ctx.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(report) => {
+                                cache
+                                    .set(algo, true, report, cm_attestation.clone(), ohttp.clone())
+                                    .await;
+                            }
+                            Err(e) => {
+                                warn!(algo, error = %e, "Background attestation cache refresh (with TLS) failed");
+                            }
                         }
                     }
                 }
@@ -1054,7 +1074,7 @@ nU+jXBG7tgClr/DntUBJx+xfNWpxLKE=
                 .as_str()
                 .map(|v| hex::decode(v).unwrap());
 
-            let report = build_ephemeral_report_data(
+            let report = crate::attestation::build_ephemeral_report_data(
                 vector["algorithm"].as_str().unwrap(),
                 &key,
                 vector["model"].as_str().unwrap(),

@@ -81,6 +81,16 @@ The proxy rejects a pin it can no longer serve with HTTP 409 and
 `error.code = "stale_model_key"`. Refresh evidence before retrying. The
 proxy does not fall back to the default key. Fetch the receipt using the
 selected signing algorithm and verify it against the original attestation.
+Receipt lookup defaults to ECDSA; pass `signing_algo=ed25519` for Ed25519 receipts.
+A stale-key response sets `x-should-retry: false` and requires caller-initiated
+re-attestation rather than an automatic inference replay.
+
+Direct callers may use this mode on all six supported v4 JSON routes. Gateway
+clients scope it to Chat Completions and do not request model TLS binding.
+Before a planned shutdown, stop admitting new inference while continuing to
+serve admitted streams and receipt lookups. Graceful HTTP shutdown alone does
+not guarantee that a later, separate receipt lookup can connect. Finish receipt
+retrieval before terminating the process.
 
 A later compromise of the live process key can expose captures from that
 process's lifetime. This mode does not provide per-request forward secrecy.

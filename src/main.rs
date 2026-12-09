@@ -244,6 +244,7 @@ async fn main() -> anyhow::Result<()> {
             attestation_cache,
             model_name,
             state.signing.clone(),
+            state.ephemeral_signers.clone(),
             state.config.gpu_no_hw_mode,
             tls_cert_fingerprint,
             state.config.attestation_cache_ttl_secs / 2,

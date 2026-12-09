@@ -317,7 +317,12 @@ impl IntoResponse for AppError {
                         "key_fingerprint": fingerprint,
                     }
                 });
-                return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+                return (
+                    StatusCode::CONFLICT,
+                    [("x-should-retry", "false")],
+                    axum::Json(body),
+                )
+                    .into_response();
             }
             AppError::TlsFingerprintUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,

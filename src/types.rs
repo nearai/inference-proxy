@@ -29,8 +29,8 @@ pub struct AttestationReport {
     pub signing_address: String,
     pub signing_algo: String,
     pub signing_public_key: String,
-    /// Metadata corresponding to an explicitly requested key mode.
-    /// The quote binds the signing identity, not this mode.
+    /// Ephemeral reports use a dedicated quote commitment to the mode, algorithm, key and model.
+    /// Default-mode reports omit this field; they never emit `kms`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_mode: Option<ModelKeyMode>,
     pub request_nonce: String,

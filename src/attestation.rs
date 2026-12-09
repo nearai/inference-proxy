@@ -545,7 +545,7 @@ pub fn spawn_cache_refresh_task(
                 None
             };
 
-            for algo in &["ecdsa", "ed25519"] {
+            for algo in &["ed25519", "ecdsa"] {
                 let (signing_address, signing_address_bytes, signing_public_key) = match *algo {
                     "ecdsa" => (
                         signing.ecdsa.signing_address.clone(),
@@ -623,6 +623,11 @@ pub fn spawn_cache_refresh_task(
                         Err(e) => {
                             warn!(algo, error = %e, "Background attestation cache refresh failed");
                         }
+                    }
+
+                    // Direct ephemeral TLS reports are populated on demand.
+                    if key_mode.is_some() {
+                        continue;
                     }
 
                     // Also refresh with TLS fingerprint if configured. Read the

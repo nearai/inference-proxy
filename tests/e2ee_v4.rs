@@ -2622,7 +2622,7 @@ async fn ephemeral_key_mode_rejects_invalid_or_retired_keys_before_inference() {
             "ephemeral keys unavailable",
             &disabled,
             with_key_mode(request(chat, "4"), Some(&active)),
-            StatusCode::CONFLICT,
+            StatusCode::SERVICE_UNAVAILABLE,
         ),
         (
             "ciphertext for the retired key relabeled with the active pin",

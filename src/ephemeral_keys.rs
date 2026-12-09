@@ -60,11 +60,13 @@ pub(crate) fn select_signer(
         .ok_or_else(|| AppError::BadRequest("Invalid ephemeral model public key".into()))?;
 
     let signer = available_signers
-        .map(|signers| signers.signer(ctx.algo))
-        .filter(|signer| pin.eq_ignore_ascii_case(signer.identity().2))
-        .ok_or_else(|| AppError::StaleModelKey {
+        .ok_or(AppError::EphemeralModelKeyUnavailable)?
+        .signer(ctx.algo);
+    if !pin.eq_ignore_ascii_case(signer.identity().2) {
+        return Err(AppError::StaleModelKey {
             fingerprint: hex::encode(Sha256::digest(pin_bytes)),
-        })?;
+        });
+    }
 
     Ok(Some(signer))
 }

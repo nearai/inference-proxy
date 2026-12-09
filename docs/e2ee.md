@@ -46,7 +46,8 @@ without environment-variable configuration.
 Request `GET /v1/attestation/report` with `key_mode=ephemeral`,
 `signing_algo=ed25519` or `signing_algo=ecdsa`, and a fresh 32-byte hex nonce. Verify the quote and
 expected measurements before encrypting to the returned signer. An ephemeral
-report has `key_mode: ephemeral` in JSON. Verify the following dedicated
+report has `key_mode: ephemeral` in JSON. Default-mode reports omit `key_mode`;
+they never emit `kms`. Verify the following dedicated
 64-byte binding using the requested mode, algorithm, canonical model and nonce:
 
 ```text
@@ -78,10 +79,15 @@ For a request, use the canonical model ID, send `X-Key-Mode: ephemeral`, and
 pin the hex-encoded canonical public key in `X-Model-Pub-Key`, in addition
 to the regular v4 headers.
 The proxy rejects a pin it can no longer serve with HTTP 409 and
-`error.code = "stale_model_key"`. Refresh evidence before retrying. The
+`error.code = "stale_model_key"`. Use another untried, verified candidate on a caller-initiated retry, or refresh
+evidence if none remains. The
 proxy does not fall back to the default key. Fetch the receipt using the
 selected signing algorithm and verify it against the original attestation.
 Receipt lookup defaults to ECDSA; pass `signing_algo=ed25519` for Ed25519 receipts.
+A process without ephemeral signers returns `503 ephemeral_model_key_unavailable`.
+Ed25519 cache entries warm before ECDSA; direct ephemeral TLS reports populate
+on demand.
+
 A stale-key response sets `x-should-retry: false` and requires caller-initiated
 re-attestation rather than an automatic inference replay.
 

@@ -33,17 +33,23 @@ pub async fn completions(
         &headers,
         state.config.min_e2ee_version,
     )?;
+    let ephemeral_signer = crate::ephemeral_keys::select_signer(
+        &headers,
+        enc_ctx.as_ref(),
+        state.ephemeral_signers.as_ref(),
+    )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
     let original_request_hash = Some(resolve_request_hash_for_signing(&request_body));
 
     // Decrypt request payload before mutating proxy-controlled fields (see chat route).
     let active_enc = match enc_ctx {
-        Some(ctx) => Some(encryption::decrypt_request(
+        Some(ctx) => Some(encryption::decrypt_request_with_signer(
             &mut request_json,
             Endpoint::Completions,
             ctx,
             &state.signing,
+            ephemeral_signer.map(|signer| (signer, state.config.model_name.as_str())),
             &state.e2ee_replay_cache,
         )?),
         None => None,

@@ -229,7 +229,7 @@ pub async fn run_chat_completion(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     let http_client = state.http_client.clone();
-    let signing = state.signing.clone();
+    let signing = crate::encryption::receipt_signer(&state.signing, replay_enc.as_ref());
     let cache = state.cache.clone();
     let model_name = state.config.model_name.clone();
     let max_iterations = state.config.agent_loop_max_iterations;

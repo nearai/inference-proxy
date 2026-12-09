@@ -29,6 +29,7 @@ pub const DEFAULT_ATTESTATION_MAX_INFLIGHT: usize = 5;
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 struct AttestationCacheKey {
     signing_algo: String,
+    key_mode: Option<crate::types::ModelKeyMode>,
     include_tls_fingerprint: bool,
 }
 
@@ -313,14 +314,25 @@ impl AttestationCache {
         }
     }
 
-    /// Get pre-serialized JSON bytes for a cached report, if fresh.
+    /// Get bytes for a fresh default-mode cached report.
     pub async fn get_bytes(
         &self,
         signing_algo: &str,
         include_tls_fingerprint: bool,
     ) -> Option<bytes::Bytes> {
+        self.get_bytes_for_mode(signing_algo, None, include_tls_fingerprint)
+            .await
+    }
+
+    async fn get_bytes_for_mode(
+        &self,
+        signing_algo: &str,
+        key_mode: Option<crate::types::ModelKeyMode>,
+        include_tls_fingerprint: bool,
+    ) -> Option<bytes::Bytes> {
         let key = AttestationCacheKey {
             signing_algo: signing_algo.to_string(),
+            key_mode,
             include_tls_fingerprint,
         };
         let reports = self.reports.read().await;
@@ -343,6 +355,7 @@ impl AttestationCache {
     ) -> Option<AttestationReport> {
         let key = AttestationCacheKey {
             signing_algo: signing_algo.to_string(),
+            key_mode: None,
             include_tls_fingerprint,
         };
         let reports = self.reports.read().await;
@@ -389,6 +402,7 @@ impl AttestationCache {
         };
         let key = AttestationCacheKey {
             signing_algo: signing_algo.to_string(),
+            key_mode: report.key_mode,
             include_tls_fingerprint,
         };
         let mut reports = self.reports.write().await;
@@ -503,6 +517,7 @@ pub fn spawn_cache_refresh_task(
     cache: Arc<AttestationCache>,
     model_name: String,
     signing: Arc<crate::signing::SigningPair>,
+    ephemeral_signers: Option<crate::signing::EphemeralSigners>,
     gpu_no_hw_mode: bool,
     tls_cert_tracker: Arc<TlsCertTracker>,
     refresh_interval_secs: u64,
@@ -530,7 +545,7 @@ pub fn spawn_cache_refresh_task(
                 None
             };
 
-            for algo in &["ecdsa", "ed25519"] {
+            for algo in &["ed25519", "ecdsa"] {
                 let (signing_address, signing_address_bytes, signing_public_key) = match *algo {
                     "ecdsa" => (
                         signing.ecdsa.signing_address.clone(),
@@ -545,50 +560,38 @@ pub fn spawn_cache_refresh_task(
                     _ => unreachable!(),
                 };
 
-                // Refresh without TLS fingerprint (most common).
-                // GPU evidence serialization is handled by the worker Mutex.
-                let delegate_ctx = delegate_refresh.as_ref().map(|d| DelegateContext {
-                    config: &d.config,
-                    http_client: &d.http_client,
-                });
-                match generate_attestation_inner(
-                    AttestationParams {
-                        model_name: &model_name,
-                        signing_address: &signing_address,
-                        signing_algo: algo,
-                        signing_public_key: &signing_public_key,
-                        signing_address_bytes: &signing_address_bytes,
-                        nonce: None,
-                        gpu_no_hw_mode,
-                        tls_cert_fingerprint: None,
-                    },
-                    rand::random(),
-                    Some(&cache),
-                    delegate_ctx.as_ref(),
-                )
-                .await
-                {
-                    Ok(report) => {
-                        cache
-                            .set(
-                                algo,
-                                false,
-                                report,
-                                cm_attestation.clone(),
-                                ohttp_attestation_ed25519.clone(),
-                            )
-                            .await;
-                        info!(algo, "Background attestation cache refresh succeeded");
-                    }
-                    Err(e) => {
-                        warn!(algo, error = %e, "Background attestation cache refresh failed");
-                    }
+                let mut identities = vec![(
+                    None,
+                    signing_address,
+                    signing_address_bytes,
+                    signing_public_key,
+                )];
+                if let Some(signers) = &ephemeral_signers {
+                    let algorithm = if *algo == "ecdsa" {
+                        crate::encryption::EncryptionAlgo::Ecdsa
+                    } else {
+                        crate::encryption::EncryptionAlgo::Ed25519
+                    };
+                    let signer = signers.signer(algorithm);
+                    let (address, bytes, key) = signer.identity();
+                    identities.push((
+                        Some(crate::types::ModelKeyMode::Ephemeral),
+                        address.to_owned(),
+                        bytes.to_vec(),
+                        key.to_owned(),
+                    ));
                 }
+                for (key_mode, signing_address, signing_address_bytes, signing_public_key) in
+                    identities
+                {
+                    let ohttp = if key_mode.is_none() {
+                        ohttp_attestation_ed25519.clone()
+                    } else {
+                        None
+                    };
 
-                // Also refresh with TLS fingerprint if configured. Read the
-                // current value through the tracker — it may have just been
-                // updated by `refresh_if_changed` above.
-                if let Some(ref fp) = tls_cert_tracker.current() {
+                    // Refresh without TLS fingerprint (most common).
+                    // GPU evidence serialization is handled by the worker Mutex.
                     let delegate_ctx = delegate_refresh.as_ref().map(|d| DelegateContext {
                         config: &d.config,
                         http_client: &d.http_client,
@@ -600,9 +603,10 @@ pub fn spawn_cache_refresh_task(
                             signing_algo: algo,
                             signing_public_key: &signing_public_key,
                             signing_address_bytes: &signing_address_bytes,
+                            key_mode,
                             nonce: None,
                             gpu_no_hw_mode,
-                            tls_cert_fingerprint: Some(fp.as_str()),
+                            tls_cert_fingerprint: None,
                         },
                         rand::random(),
                         Some(&cache),
@@ -612,17 +616,54 @@ pub fn spawn_cache_refresh_task(
                     {
                         Ok(report) => {
                             cache
-                                .set(
-                                    algo,
-                                    true,
-                                    report,
-                                    cm_attestation.clone(),
-                                    ohttp_attestation_ed25519.clone(),
-                                )
+                                .set(algo, false, report, cm_attestation.clone(), ohttp.clone())
                                 .await;
+                            info!(algo, "Background attestation cache refresh succeeded");
                         }
                         Err(e) => {
-                            warn!(algo, error = %e, "Background attestation cache refresh (with TLS) failed");
+                            warn!(algo, error = %e, "Background attestation cache refresh failed");
+                        }
+                    }
+
+                    // Direct ephemeral TLS reports are populated on demand.
+                    if key_mode.is_some() {
+                        continue;
+                    }
+
+                    // Also refresh with TLS fingerprint if configured. Read the
+                    // current value through the tracker — it may have just been
+                    // updated by `refresh_if_changed` above.
+                    if let Some(ref fp) = tls_cert_tracker.current() {
+                        let delegate_ctx = delegate_refresh.as_ref().map(|d| DelegateContext {
+                            config: &d.config,
+                            http_client: &d.http_client,
+                        });
+                        match generate_attestation_inner(
+                            AttestationParams {
+                                model_name: &model_name,
+                                signing_address: &signing_address,
+                                signing_algo: algo,
+                                signing_public_key: &signing_public_key,
+                                signing_address_bytes: &signing_address_bytes,
+                                key_mode,
+                                nonce: None,
+                                gpu_no_hw_mode,
+                                tls_cert_fingerprint: Some(fp.as_str()),
+                            },
+                            rand::random(),
+                            Some(&cache),
+                            delegate_ctx.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(report) => {
+                                cache
+                                    .set(algo, true, report, cm_attestation.clone(), ohttp.clone())
+                                    .await;
+                            }
+                            Err(e) => {
+                                warn!(algo, error = %e, "Background attestation cache refresh (with TLS) failed");
+                            }
                         }
                     }
                 }
@@ -677,6 +718,49 @@ fn build_report_data(
     }
     data[32..64].copy_from_slice(nonce);
     data
+}
+
+/// This separate, versioned domain prevents a default-key report from proving
+/// ephemeral mode. The marker makes the optional TLS fingerprint unambiguous.
+fn build_ephemeral_report_data(
+    signing_algo: &str,
+    signer: &[u8],
+    model: &str,
+    nonce: &[u8; 32],
+    cert_fingerprint: Option<&[u8]>,
+) -> Result<Vec<u8>, AttestationError> {
+    let (expected_key_len, domain): (usize, &[u8]) = match signing_algo {
+        "ed25519" => (32, b"nearai-ephemeral-ed25519-model-key-v1\0"),
+        "ecdsa" => (64, b"nearai-ephemeral-ecdsa-model-key-v1\0"),
+        _ => return Err(anyhow::anyhow!("unsupported ephemeral signing algorithm").into()),
+    };
+    if signer.len() != expected_key_len {
+        return Err(anyhow::anyhow!("invalid ephemeral public key length").into());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(signer);
+    hasher.update(
+        u32::try_from(model.len())
+            .map_err(anyhow::Error::from)?
+            .to_be_bytes(),
+    );
+    hasher.update(model.as_bytes());
+
+    match cert_fingerprint {
+        Some(fingerprint) => {
+            let fingerprint: &[u8; 32] = fingerprint
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid ephemeral attestation TLS fingerprint"))?;
+            hasher.update([1]);
+            hasher.update(fingerprint);
+        }
+        None => hasher.update([0]),
+    }
+
+    let mut data = hasher.finalize().to_vec();
+    data.extend_from_slice(nonce);
+    Ok(data)
 }
 
 /// Parse nonce from hex string or generate random 32 bytes.
@@ -981,6 +1065,34 @@ nU+jXBG7tgClr/DntUBJx+xfNWpxLKE=
     }
 
     #[test]
+    fn ephemeral_shared_vectors_cover_models_algorithms_and_tls() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test-fixtures/ephemeral-model-key.json"))
+                .unwrap();
+        let nonce: [u8; 32] = hex::decode(fixture["nonce"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        for vector in fixture["vectors"].as_array().unwrap() {
+            let key = hex::decode(vector["public_key"].as_str().unwrap()).unwrap();
+            let tls = vector["tls_fingerprint"]
+                .as_str()
+                .map(|v| hex::decode(v).unwrap());
+
+            let report = crate::attestation::build_ephemeral_report_data(
+                vector["algorithm"].as_str().unwrap(),
+                &key,
+                vector["model"].as_str().unwrap(),
+                &nonce,
+                tls.as_deref(),
+            )
+            .unwrap();
+
+            assert_eq!(hex::encode(report), vector["report_data"].as_str().unwrap());
+        }
+    }
+
+    #[test]
     fn test_compute_spki_hash_valid_cert() {
         let path = write_temp_file("valid_cert", TEST_CERT_PEM);
 
@@ -1037,6 +1149,7 @@ pub struct AttestationParams<'a> {
     pub signing_algo: &'a str,
     pub signing_public_key: &'a str,
     pub signing_address_bytes: &'a [u8],
+    pub key_mode: Option<crate::types::ModelKeyMode>,
     pub nonce: Option<&'a str>,
     pub gpu_no_hw_mode: bool,
     pub tls_cert_fingerprint: Option<&'a str>,
@@ -1284,11 +1397,20 @@ async fn generate_attestation_inner(
         .map_err(|e| {
             AttestationError::Internal(anyhow::anyhow!("bad cert fingerprint hex: {e}"))
         })?;
-    let report_data = build_report_data(
-        params.signing_address_bytes,
-        &nonce_bytes,
-        fp_bytes.as_deref(),
-    );
+    let report_data = match params.key_mode {
+        Some(crate::types::ModelKeyMode::Ephemeral) => build_ephemeral_report_data(
+            params.signing_algo,
+            &hex::decode(params.signing_public_key).map_err(anyhow::Error::from)?,
+            params.model_name,
+            &nonce_bytes,
+            fp_bytes.as_deref(),
+        )?,
+        None => build_report_data(
+            params.signing_address_bytes,
+            &nonce_bytes,
+            fp_bytes.as_deref(),
+        ),
+    };
 
     // Run TDX quote and GPU evidence collection in parallel.
     // These are independent: TDX quote talks to dstack via Unix socket,
@@ -1339,6 +1461,7 @@ async fn generate_attestation_inner(
         signing_address: params.signing_address.to_string(),
         signing_algo: params.signing_algo.to_string(),
         signing_public_key: params.signing_public_key.to_string(),
+        key_mode: params.key_mode,
         request_nonce: nonce_hex,
         intel_quote: quote_result.quote,
         nvidia_payload,
@@ -1383,7 +1506,11 @@ pub(crate) async fn generate_attestation_with_compose(
     if params.nonce.is_none() {
         if let Some(cache) = cache {
             if let Some(bytes) = cache
-                .get_bytes(params.signing_algo, params.tls_cert_fingerprint.is_some())
+                .get_bytes_for_mode(
+                    params.signing_algo,
+                    params.key_mode,
+                    params.tls_cert_fingerprint.is_some(),
+                )
                 .await
             {
                 return Ok((AttestationResult::CachedBytes(bytes), None));
@@ -1412,6 +1539,143 @@ pub(crate) async fn generate_attestation_with_compose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ephemeral_report_binds_signer_mode_model_nonce_and_tls_fingerprint() {
+        let signer = [0xaa; 32];
+        let nonce = [0xbb; 32];
+        let fingerprint = [0xcc; 32];
+
+        let unbound_tls =
+            build_ephemeral_report_data("ed25519", &signer, "test-model", &nonce, None).unwrap();
+        let bound_tls = build_ephemeral_report_data(
+            "ed25519",
+            &signer,
+            "test-model",
+            &nonce,
+            Some(&fingerprint),
+        )
+        .unwrap();
+
+        assert_eq!(
+            hex::encode(&unbound_tls[..32]),
+            "bbe226855658d2830a2747fd46503e9fa066287c48cf7c5a551ca754857b18cd",
+        );
+        assert_eq!(
+            hex::encode(&bound_tls[..32]),
+            "349693fb2b27264921cc9efbf20600c3d25474a7a2113fcf3cdde6dfea0294ba",
+        );
+        assert_eq!(&unbound_tls[32..], &nonce);
+        assert_eq!(&bound_tls[32..], &nonce);
+        assert_ne!(unbound_tls, build_report_data(&signer, &nonce, None));
+        assert_ne!(
+            bound_tls,
+            build_report_data(&signer, &nonce, Some(&fingerprint))
+        );
+        assert_ne!(
+            unbound_tls,
+            build_ephemeral_report_data("ed25519", &[0x11; 32], "test-model", &nonce, None)
+                .unwrap(),
+        );
+        assert_ne!(
+            bound_tls,
+            build_ephemeral_report_data(
+                "ed25519",
+                &signer,
+                "test-model",
+                &nonce,
+                Some(&[0x11; 32])
+            )
+            .unwrap(),
+        );
+        assert_ne!(
+            unbound_tls,
+            build_ephemeral_report_data("ed25519", &signer, "different-model", &nonce, None)
+                .unwrap(),
+        );
+        assert!(
+            build_ephemeral_report_data("ed25519", &signer[..20], "test-model", &nonce, None)
+                .is_err()
+        );
+        assert!(build_ephemeral_report_data(
+            "ed25519",
+            &signer,
+            "test-model",
+            &nonce,
+            Some(&fingerprint[..31])
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ephemeral_ecdsa_report_binds_the_raw_secp256k1_public_key() {
+        let key = crate::signing::EcdsaContext::from_key_bytes(
+            &hex::decode(format!("{}01", "00".repeat(31)))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+        .unwrap();
+        let public_key = hex::decode(&key.signing_public_key).unwrap();
+        let nonce = [0xbb; 32];
+
+        let report =
+            build_ephemeral_report_data("ecdsa", &public_key, "test-model", &nonce, None).unwrap();
+
+        assert_eq!(&report[32..], &nonce);
+        assert_eq!(
+            hex::encode(&report[..32]),
+            "7554c2bc6793deae333ce9204db07bc04eabf290a81923238518ea4195ed2a68",
+        );
+        assert!(
+            build_ephemeral_report_data("ed25519", &public_key, "test-model", &nonce, None)
+                .is_err()
+        );
+        assert!(build_ephemeral_report_data(
+            "ecdsa",
+            &key.signing_address_bytes,
+            "test-model",
+            &nonce,
+            None
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn attestation_cache_separates_default_and_ephemeral_evidence() {
+        use crate::types::ModelKeyMode;
+
+        let cache = AttestationCache::new(300);
+        let default = make_test_report("ed25519", "default");
+        let ephemeral = AttestationReport {
+            key_mode: Some(ModelKeyMode::Ephemeral),
+            ..make_test_report("ed25519", "ephemeral")
+        };
+
+        cache.set("ed25519", false, default, None, None).await;
+        assert!(cache
+            .get_bytes_for_mode("ed25519", Some(ModelKeyMode::Ephemeral), false)
+            .await
+            .is_none());
+
+        cache.set("ed25519", false, ephemeral, None, None).await;
+        let default = cache
+            .get_bytes_for_mode("ed25519", None, false)
+            .await
+            .unwrap();
+        let ephemeral = cache
+            .get_bytes_for_mode("ed25519", Some(ModelKeyMode::Ephemeral), false)
+            .await
+            .unwrap();
+        let default: crate::types::AttestationResponse = serde_json::from_slice(&default).unwrap();
+        let ephemeral: crate::types::AttestationResponse =
+            serde_json::from_slice(&ephemeral).unwrap();
+
+        assert_eq!(default.report.key_mode, None);
+        assert_eq!(default.report.request_nonce, "default");
+        assert_eq!(ephemeral.report.key_mode, Some(ModelKeyMode::Ephemeral));
+        assert_eq!(ephemeral.report.request_nonce, "ephemeral");
+    }
 
     #[test]
     fn test_build_report_data_structure() {
@@ -1724,6 +1988,7 @@ mod tests {
             signing_address: "0xtest".to_string(),
             signing_algo: algo.to_string(),
             signing_public_key: "pk".to_string(),
+            key_mode: None,
             request_nonce: nonce.to_string(),
             intel_quote: "quote".to_string(),
             nvidia_payload: "payload".to_string(),
@@ -1745,6 +2010,7 @@ mod tests {
             signing_address: "test",
             signing_public_key: "test",
             signing_address_bytes: &[1; 20],
+            key_mode: None,
             gpu_no_hw_mode: true,
             tls_cert_fingerprint: None,
         };

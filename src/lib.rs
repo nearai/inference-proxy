@@ -13,6 +13,7 @@ pub mod config;
 pub mod content_policy;
 pub mod direct_deprecation;
 pub mod encryption;
+mod ephemeral_keys;
 pub mod error;
 pub mod forward_body;
 pub mod gpu_evidence_delegate;
@@ -48,6 +49,7 @@ pub use request_tracing::{request_id_middleware, TracingIds};
 pub struct AppState {
     pub config: Arc<config::Config>,
     pub signing: Arc<signing::SigningPair>,
+    pub ephemeral_signers: Option<signing::EphemeralSigners>,
     pub cache: Arc<cache::ChatCache>,
     pub attestation_cache: Arc<attestation::AttestationCache>,
     pub http_client: reqwest::Client,

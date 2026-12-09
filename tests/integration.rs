@@ -316,6 +316,7 @@ fn build_test_app_inner_with_pool(
     );
 
     let state = AppState {
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),
@@ -4884,6 +4885,7 @@ fn build_test_app_with_cloud_api_retries(
     ]));
 
     let state = AppState {
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),
@@ -7715,6 +7717,7 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),
@@ -8236,6 +8239,7 @@ async fn start_ohttp_server_with_options(
     let backend_pool = Arc::new(backend_pool::BackendPool::new(vec![mock_url.to_string()]));
 
     let state = AppState {
+        ephemeral_signers: None,
         api_key_cache: Default::default(),
         rerank_limiter: Default::default(),
         config: Arc::new(config),

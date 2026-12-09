@@ -30,6 +30,77 @@ top-level keys are rejected with `400 Bad Request`:
 Multipart uploads (`/v1/images/edits`, `/v1/audio/transcriptions`) are rejected
 with `400 Bad Request` under `X-Encryption-Version: 4`.
 
+### Ephemeral model key mode
+
+TEE proxies automatically generate an Ed25519 signer and an ECDSA signer in
+memory at startup. Each key lives for the lifetime of the process. Ephemeral
+mode remains opt-in per request; requests without it keep using the default
+keys. Ephemeral keys are unavailable in development and non-TEE modes.
+
+Attestation requests default to ECDSA when `signing_algo` is omitted, regardless
+of key mode. Request `signing_algo=ed25519` to use an Ed25519 signer and its
+derived X25519 request key, or `signing_algo=ecdsa` to use the secp256k1 key for
+encryption and receipts. Both algorithms are available from the same process,
+without environment-variable configuration.
+
+Request `GET /v1/attestation/report` with `key_mode=ephemeral`,
+`signing_algo=ed25519` or `signing_algo=ecdsa`, and a fresh 32-byte hex nonce. Verify the quote and
+expected measurements before encrypting to the returned signer. An ephemeral
+report has `key_mode: ephemeral` in JSON. Default-mode reports omit `key_mode`;
+they never emit `kms`. Verify the following dedicated
+64-byte binding using the requested mode, algorithm, canonical model and nonce:
+
+```text
+domain = UTF8("nearai-ephemeral-ed25519-model-key-v1") || 0x00
+       | UTF8("nearai-ephemeral-ecdsa-model-key-v1") || 0x00
+
+report_data = SHA-256(domain || canonical_public_key
+                     || model_utf8_length_u32be || model_utf8
+                     || tls_binding) || caller_nonce_32
+
+tls_binding = 0x00 | 0x01 || raw_tls_spki_sha256_32
+```
+
+The canonical public key is 32 raw Ed25519 bytes or 64 raw secp256k1 `X || Y`
+bytes without the `0x04` prefix. Length is the UTF-8 byte length of the exact
+configured model ID, encoded as four big-endian bytes. Do not normalize model
+names or hash hexadecimal key text. For ECDSA, also validate the key and check
+that its derived address matches the reported receipt signing address.
+
+When `include_tls_fingerprint=true`, an unavailable TLS fingerprint returns
+HTTP 503 with error type `tls_fingerprint_unavailable` in either key mode.
+The fingerprint is the SHA-256 of the certificate SPKI. Compare it with the
+observed peer when verifying a direct TLS connection. An ephemeral verifier
+must not fall back to the default report-data layout on a mismatch.
+Default/KMS and OHTTP bootstrap evidence retain their existing contracts.
+Key lifecycle guarantees depend on the approved measured implementation.
+
+For a request, use the canonical model ID, send `X-Key-Mode: ephemeral`, and
+pin the hex-encoded canonical public key in `X-Model-Pub-Key`, in addition
+to the regular v4 headers.
+The proxy rejects a pin it can no longer serve with HTTP 409 and
+`error.code = "stale_model_key"`. Use another untried, verified candidate on a caller-initiated retry, or refresh
+evidence if none remains. The
+proxy does not fall back to the default key. Fetch the receipt using the
+selected signing algorithm and verify it against the original attestation.
+Receipt lookup defaults to ECDSA; pass `signing_algo=ed25519` for Ed25519 receipts.
+A process without ephemeral signers returns `503 ephemeral_model_key_unavailable`.
+Ed25519 cache entries warm before ECDSA; direct ephemeral TLS reports populate
+on demand.
+
+A stale-key response sets `x-should-retry: false` and requires caller-initiated
+re-attestation rather than an automatic inference replay.
+
+Direct callers may use this mode on all six supported v4 JSON routes. Gateway
+clients scope it to Chat Completions and do not request model TLS binding.
+Before a planned shutdown, stop admitting new inference while continuing to
+serve admitted streams and receipt lookups. Graceful HTTP shutdown alone does
+not guarantee that a later, separate receipt lookup can connect. Finish receipt
+retrieval before terminating the process.
+
+A later compromise of the live process key can expose captures from that
+process's lifetime. This mode does not provide per-request forward secrecy.
+
 ### Request framing, padding, and AAD
 
 The plaintext inside `encrypted_request` is a binary frame padded with zero

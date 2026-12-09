@@ -18,7 +18,7 @@ use super::{
     EncryptionContext, Endpoint, ResponseTransform,
 };
 use crate::error::AppError;
-use crate::signing::SigningPair;
+use crate::signing::{EphemeralSigner, SigningPair};
 
 /// Domain prefix for E2EE v4 request AAD.
 pub const E2EE_V4_REQUEST_DOMAIN: &[u8] = b"nearai-e2ee-request-v4";
@@ -283,6 +283,7 @@ pub struct V4Session {
     pub request_shared_secret: [u8; 32],
     pub outer_stream: bool,
     pub rerank_options: V4RerankOptions,
+    pub(crate) ephemeral_signer: Option<EphemeralSigner>,
     replay_guard: Arc<Mutex<Option<ReplayNonceGuard>>>,
 }
 
@@ -628,19 +629,30 @@ fn decrypt_request_raw(
     data: &[u8],
     ctx: &EncryptionContext,
     signing: &SigningPair,
+    ephemeral_signer: Option<&EphemeralSigner>,
     aad: &[u8],
 ) -> Result<(Vec<u8>, [u8; 32]), AppError> {
-    match ctx.algo {
-        EncryptionAlgo::Ed25519 => {
-            let x25519_secret =
-                ed25519_suite::ed25519_secret_to_x25519(signing.ed25519.secret_bytes());
+    match (ctx.algo, ephemeral_signer) {
+        (EncryptionAlgo::Ed25519, None | Some(EphemeralSigner::Ed25519(_))) => {
+            let ed25519 = match ephemeral_signer {
+                Some(EphemeralSigner::Ed25519(key)) => key,
+                _ => &signing.ed25519,
+            };
+            let x25519_secret = ed25519_suite::ed25519_secret_to_x25519(ed25519.secret_bytes());
             ed25519_suite::decrypt_with_aad_and_shared_secret(data, &x25519_secret, aad)
                 .map_err(|_| AppError::BadRequest("Decryption failed".to_string()))
         }
-        EncryptionAlgo::Ecdsa => {
-            ecies::decrypt_with_aad_and_shared_secret(data, signing.ecdsa.secret_key(), aad)
+        (EncryptionAlgo::Ecdsa, None | Some(EphemeralSigner::Ecdsa(_))) => {
+            let ecdsa = match ephemeral_signer {
+                Some(EphemeralSigner::Ecdsa(key)) => key,
+                _ => &signing.ecdsa,
+            };
+            ecies::decrypt_with_aad_and_shared_secret(data, ecdsa.secret_key(), aad)
                 .map_err(|_| AppError::BadRequest("Decryption failed".to_string()))
         }
+        _ => Err(AppError::BadRequest(
+            "Ephemeral signing algorithm mismatch".into(),
+        )),
     }
 }
 
@@ -653,18 +665,39 @@ pub fn decrypt_request_envelope(
     signing: &SigningPair,
     replay_cache: &E2eeReplayCache,
 ) -> Result<V4Session, AppError> {
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("system clock error: {e}")))?
-        .as_secs();
-    decrypt_request_envelope_at(value, endpoint, ctx, signing, replay_cache, now_secs)
+    decrypt_request_envelope_with_signer(value, endpoint, ctx, signing, None, replay_cache)
 }
 
-pub(crate) fn decrypt_request_envelope_at(
+pub(crate) fn decrypt_request_envelope_with_signer(
     value: &mut Value,
     endpoint: Endpoint,
     ctx: &EncryptionContext,
     signing: &SigningPair,
+    ephemeral_signer: Option<EphemeralSigner>,
+    replay_cache: &E2eeReplayCache,
+) -> Result<V4Session, AppError> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("system clock error: {e}")))?
+        .as_secs();
+
+    decrypt_request_envelope_at(
+        value,
+        endpoint,
+        ctx,
+        signing,
+        ephemeral_signer,
+        replay_cache,
+        now_secs,
+    )
+}
+
+fn decrypt_request_envelope_at(
+    value: &mut Value,
+    endpoint: Endpoint,
+    ctx: &EncryptionContext,
+    signing: &SigningPair,
+    ephemeral_signer: Option<EphemeralSigner>,
     replay_cache: &E2eeReplayCache,
     now_secs: u64,
 ) -> Result<V4Session, AppError> {
@@ -674,7 +707,8 @@ pub(crate) fn decrypt_request_envelope_at(
     let raw_bytes = hex::decode(&encrypted_hex)
         .map_err(|_| AppError::BadRequest("Encrypted field is not valid hex".to_string()))?;
     let aad = build_request_aad(ctx, path, &outer_model, outer_stream)?;
-    let (frame, req_shared_secret) = decrypt_request_raw(&raw_bytes, ctx, signing, &aad)?;
+    let (frame, req_shared_secret) =
+        decrypt_request_raw(&raw_bytes, ctx, signing, ephemeral_signer.as_ref(), &aad)?;
 
     let (client_unix_secs, request_nonce, inner_bytes) = unpad_request_frame(&frame)?;
 
@@ -783,6 +817,7 @@ pub(crate) fn decrypt_request_envelope_at(
         request_shared_secret: req_shared_secret,
         outer_stream,
         rerank_options,
+        ephemeral_signer,
         replay_guard: Arc::new(Mutex::new(Some(replay_guard))),
     })
 }
@@ -1630,6 +1665,7 @@ mod tests {
                 Endpoint::ChatCompletions,
                 &ctx,
                 &signing,
+                None,
                 &cache,
                 unix_secs,
             )
@@ -1695,6 +1731,7 @@ mod tests {
                 Endpoint::ChatCompletions,
                 &ctx,
                 &signing,
+                None,
                 &cache2,
                 unix_secs,
             )
@@ -1804,6 +1841,7 @@ mod tests {
             request_shared_secret: [7u8; 32],
             outer_stream: false,
             rerank_options: V4RerankOptions::default(),
+            ephemeral_signer: None,
             replay_guard: Arc::new(Mutex::new(Some(guard))),
         };
         let state = V4ResponseState::new(Endpoint::ImagesGenerations, ctx, session).unwrap();

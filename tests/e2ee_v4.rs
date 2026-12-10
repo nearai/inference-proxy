@@ -2679,6 +2679,7 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         key_mode,
         request_nonce: "00".repeat(32),
         intel_quote: "test quote".into(),
+        dstack_attestation: None,
         nvidia_payload: String::new(),
         event_log: json!({}),
         info: json!({}),

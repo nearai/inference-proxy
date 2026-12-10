@@ -2682,6 +2682,7 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         nvidia_payload: String::new(),
         event_log: json!({}),
         info: json!({}),
+        dstack_attestation: None,
         tls_cert_fingerprint: None,
     };
     cache

@@ -275,14 +275,23 @@ impl RequestGuardConfig {
             }
             // The engine parses a structural tag sent as a string, so its
             // formats get the same checks as a tag sent as an object, and
-            // every tag the engine parses has passed them.
+            // every tag the engine parses has passed them. Only a string that
+            // starts like a JSON object or array can be a tag; any other
+            // string under this key, such as literal data in a schema, is
+            // left alone.
             ("structural_tag", Value::String(s)) => match serde_json::from_str::<Value>(s) {
                 Ok(v) => self.walk_structured(key, &v, depth + 1),
-                Err(_) => Err(refuse(
-                    "structured_json",
-                    key,
-                    "The structural tag is not valid JSON.".to_string(),
-                )),
+                Err(_)
+                    if s.trim_start_matches([' ', '\t', '\n', '\r'])
+                        .starts_with(['{', '[']) =>
+                {
+                    Err(refuse(
+                        "structured_json",
+                        key,
+                        "The structural tag is not valid JSON.".to_string(),
+                    ))
+                }
+                Err(_) => Ok(()),
             },
             ("patternProperties", Value::Object(m)) => {
                 for (pattern, sub) in m {
@@ -1401,7 +1410,12 @@ mod tests {
                 "structural_tag",
             ),
             (
-                json!({"structured_outputs": {"structural_tag": "NaN"}}),
+                json!({"structured_outputs": {"structural_tag": " \n{\"type\": \"structural_tag\",
+                    \"format\": {\"type\": \"const_string\", \"value\": NaN}}"}}),
+                "structural_tag",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag": "[{\"begin\": \"\\ud800\"}]"}}),
                 "structural_tag",
             ),
         ] {
@@ -1418,6 +1432,10 @@ mod tests {
             json!({"response_format": {"type": "structural_tag",
                 "format": {"type": "const_string", "value": "a"}}}),
             json!({"messages": [{"role": "user", "content": "hi", "structural_tag": "{not json"}]}),
+            json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x",
+                "schema": {"type": "object", "const": {"structural_tag": "hello"}}}}}),
+            json!({"tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "type": "object", "examples": [{"structural_tag": "plain text"}]}}}]}),
         ] {
             passes(body);
         }

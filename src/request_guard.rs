@@ -237,7 +237,8 @@ impl RequestGuardConfig {
     }
 
     /// Structured-output constraints anywhere outside the prompt: regexes,
-    /// JSON-schema `pattern` / `patternProperties`, and grammars.
+    /// JSON-schema `pattern` / `patternProperties`, and grammars, also inside
+    /// JSON-schema and structural-tag strings.
     fn check_structured(&self, body: &Map<String, Value>) -> Result<(), AppError> {
         for (key, value) in body {
             if matches!(key.as_str(), "messages" | "prompt" | "input") {
@@ -272,6 +273,17 @@ impl RequestGuardConfig {
                     Err(_) => Ok(()),
                 }
             }
+            // The engine parses a structural tag sent as a string, so its
+            // formats get the same checks as a tag sent as an object, and
+            // every tag the engine parses has passed them.
+            ("structural_tag", Value::String(s)) => match serde_json::from_str::<Value>(s) {
+                Ok(v) => self.walk_structured(key, &v, depth + 1),
+                Err(_) => Err(refuse(
+                    "structured_json",
+                    key,
+                    "The structural tag is not valid JSON.".to_string(),
+                )),
+            },
             ("patternProperties", Value::Object(m)) => {
                 for (pattern, sub) in m {
                     self.check_pattern(key, pattern)?;
@@ -1337,6 +1349,86 @@ mod tests {
         };
         assert!(allow
             .apply_completion_body(&mut json!({"ebnf": "root ::= \"a\""}))
+            .is_ok());
+    }
+
+    #[test]
+    fn structural_tags_get_the_structured_output_checks() {
+        let slow = "^(.{0,500}){0,500}$";
+        let tag = |format: Value| json!({"type": "structural_tag", "format": format}).to_string();
+        let grammar = json!({"type": "grammar", "grammar": "root ::= \"a\""});
+        let legacy = |schema: Value| {
+            json!({"structures": [{"begin": "<a>", "schema": schema, "end": "</a>"}],
+                "triggers": ["<a>"]})
+            .to_string()
+        };
+        for (body, param) in [
+            (
+                json!({"structured_outputs": {"structural_tag": tag(grammar.clone())}}),
+                "grammar",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag": tag(json!({"type": "tag",
+                    "begin": "<a>", "content": grammar.clone(), "end": "</a>"}))}}),
+                "grammar",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag": tag(json!({"type": "sequence",
+                    "elements": [{"type": "const_string", "value": "a"}, grammar.clone()]}))}}),
+                "grammar",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag":
+                    tag(json!({"type": "regex", "pattern": slow}))}}),
+                "pattern",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag": tag(json!({"type": "json_schema",
+                    "json_schema": {"type": "string", "pattern": slow}}))}}),
+                "pattern",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag":
+                    legacy(json!({"type": "string", "pattern": slow}))}}),
+                "pattern",
+            ),
+            (
+                json!({"response_format": {"type": "structural_tag", "format": grammar.clone()}}),
+                "grammar",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag": "{\"type\": \"structural_tag\""}}),
+                "structural_tag",
+            ),
+            (
+                json!({"structured_outputs": {"structural_tag": "NaN"}}),
+                "structural_tag",
+            ),
+        ] {
+            assert_eq!(rejected_param(body.clone()), param, "{body}");
+        }
+        for body in [
+            json!({"structured_outputs": {"structural_tag": tag(json!({"type": "json_schema",
+                "json_schema": {"type": "object", "properties": {"d": {"type": "string",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$"}}}}))}}),
+            json!({"structured_outputs": {"structural_tag":
+                tag(json!({"type": "regex", "pattern": "[a-z]{1,64}"}))}}),
+            json!({"structured_outputs": {"structural_tag":
+                legacy(json!({"type": "object", "properties": {"x": {"type": "integer"}}}))}}),
+            json!({"response_format": {"type": "structural_tag",
+                "format": {"type": "const_string", "value": "a"}}}),
+            json!({"messages": [{"role": "user", "content": "hi", "structural_tag": "{not json"}]}),
+        ] {
+            passes(body);
+        }
+        let allow = RequestGuardConfig {
+            allow_grammar: true,
+            ..guard()
+        };
+        assert!(allow
+            .apply_completion_body(
+                &mut json!({"structured_outputs": {"structural_tag": tag(grammar)}})
+            )
             .is_ok());
     }
 

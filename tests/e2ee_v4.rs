@@ -2683,6 +2683,7 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         event_log: json!({}),
         info: json!({}),
         tls_cert_fingerprint: None,
+        dstack_attestation: None,
     };
     cache
         .set(

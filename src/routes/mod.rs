@@ -62,10 +62,10 @@ async fn verbatim_request_capability_middleware(
 /// body reaches an engine before it can be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientBody {
-    /// A JSON body forwarded to an engine or backend. It goes through
-    /// `forward_body::prepare` (the chat route runs its two halves
-    /// separately): the request field rules, and media inlining when
-    /// `VLLM_PROXY_INLINE_MEDIA` is on, so no media URL reaches the engine.
+    /// A JSON body forwarded to an engine or backend. `forward_body::prepare`
+    /// applies the request field rules and content policy, then inlines media
+    /// when `VLLM_PROXY_INLINE_MEDIA` is on so no media URL reaches the engine.
+    /// The chat route runs the checks and media inlining separately.
     Forwarded,
     /// Not run through `forward_body::prepare`; the text says why.
     OptOut(&'static str),

@@ -76,12 +76,17 @@ static VALIDATION_MSG_RE: std::sync::LazyLock<regex::Regex> =
 static PYDANTIC_V2_TYPE_RE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"type=(\w+)").unwrap());
 
+/// Regex to match Python object representations with a hexadecimal address.
+static PYTHON_OBJECT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"<(?:[^<>\r\n]|<[^<>\r\n]*>)+[ \t]+at[ \t]+0x[0-9a-fA-F]+>").unwrap()
+});
+
 /// Sanitize validation error messages to prevent leaking user conversation content.
 ///
 /// Backend validation errors (from SGLang/vLLM) include `'input'` and `'ctx'` fields
 /// containing the original request data, which may include user messages, AI responses,
-/// and other sensitive conversation content. This function strips those fields while
-/// preserving useful error type and message information.
+/// and other sensitive conversation content. This function strips those fields and
+/// normalizes Python object representations while preserving useful error types and messages.
 pub fn sanitize_validation_errors(message: &str) -> String {
     // Check for sensitive fields in both Python dict format ('input':, 'ctx':)
     // and pydantic v2 format (input_value=, input_type=)
@@ -90,10 +95,12 @@ pub fn sanitize_validation_errors(message: &str) -> String {
         message.contains("input_value=") || message.contains("input_type=");
 
     if !has_python_dict_fields && !has_pydantic_v2_fields {
-        return message.to_string();
+        return PYTHON_OBJECT_RE
+            .replace_all(message, "<object>")
+            .into_owned();
     }
 
-    message
+    let sanitized = message
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -147,7 +154,10 @@ pub fn sanitize_validation_errors(message: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    PYTHON_OBJECT_RE
+        .replace_all(&sanitized, "<object>")
+        .into_owned()
 }
 
 /// Render an upstream URL for logs without caller-controlled credential/query data.
@@ -3369,7 +3379,24 @@ impl SseTransformer {
         Some(Bytes::from(out))
     }
 
+    fn normalize_error_message(parsed: &mut serde_json::Value) {
+        use serde_json::Value;
+
+        let message = match parsed.get("error") {
+            Some(Value::Object(_)) => parsed.pointer_mut("/error/message"),
+            Some(Value::String(_)) => parsed.get_mut("error"),
+            None | Some(Value::Null) if parsed["object"] == "error" => parsed.get_mut("message"),
+            _ => None,
+        };
+        if let Some(Value::String(message)) = message {
+            *message = sanitize_validation_errors(message);
+        }
+    }
+
     fn normalize_chunk(&self, parsed: &mut serde_json::Value) {
+        if !self.is_v4() {
+            Self::normalize_error_message(parsed);
+        }
         normalize_chat_chunk(parsed);
         if let (Some(model), Some(object)) = (&self.served_model, parsed.as_object_mut()) {
             if let Some(current) = object.get_mut("model") {
@@ -5906,6 +5933,60 @@ data: [DONE]
     }
 
     #[test]
+    fn test_sse_transformer_normalizes_error_messages_on_complete_and_flushed_lines() {
+        use serde_json::json;
+
+        let message = concat!(
+            "{'type': 'value_error', 'msg': 'Invalid <io.BytesIO object at 0xABC>', ",
+            "'input': 1, 'ctx': {}}"
+        );
+        let error = json!({
+            "object": "error", "message": message, "type": "BadRequestError",
+            "code": 400, "param": "<Reader at 0xAB>"
+        });
+        for (event, field) in [
+            (json!({"error": error}), "/error/message"),
+            (json!({"error": message}), "/error"),
+            (
+                json!({"object": "error", "error": null, "message": message}),
+                "/message",
+            ),
+            (error, "/message"),
+        ] {
+            let line = format!("data: {event}");
+            let mut expected = event;
+            *expected.pointer_mut(field).unwrap() = json!("  value_error: Invalid <object>");
+
+            let mut complete = SseTransformer::new(None);
+            let out = complete
+                .process_chunk(format!("{line}\n\n").as_bytes())
+                .unwrap();
+            assert_eq!(out, format!("data: {expected}\n\n"));
+
+            let mut buffered = SseTransformer::new(None);
+            assert!(buffered.process_chunk(line.as_bytes()).unwrap().is_empty());
+            assert_eq!(buffered.flush().unwrap(), format!("data: {expected}"));
+        }
+    }
+
+    #[test]
+    fn test_sse_transformer_preserves_completion_text_and_non_string_errors() {
+        use serde_json::json;
+
+        let text = "<io.BytesIO object at 0xABC>";
+        for event in [
+            json!({"choices": [{"delta": {"content": text, "reasoning_content": text}}]}),
+            json!({"object": "error", "error": {"message": 42}, "message": text}),
+            json!({"object": "error", "error": false, "message": text}),
+            json!({"object": "error", "message": [text]}),
+        ] {
+            let line = format!("data: {event}\n\n");
+            let mut transformer = SseTransformer::new(None);
+            assert_eq!(transformer.process_chunk(line.as_bytes()).unwrap(), line);
+        }
+    }
+
+    #[test]
     fn direct_stream_chunks_echo_the_served_model() {
         let mut transformer =
             SseTransformer::new(None).with_served_model(Some("served-model".to_string()));
@@ -6299,6 +6380,36 @@ data: [DONE]
         )
         .is_ok());
         assert_eq!(records[2], "data: [DONE]");
+
+        // 5. An upstream error (complete or buffered at EOF) produces a single
+        // encrypted abort followed by [DONE] without exposing the raw error.
+        let error = serde_json::json!({"error": {
+            "message": "Invalid <io.BytesIO object at 0xABC>", "type": "BadRequestError", "code": 400
+        }});
+        for (nonce, buffered) in [(5, false), (6, true)] {
+            let mut tx_error = make_v4_transformer(nonce);
+            let out = if buffered {
+                assert!(tx_error
+                    .process_chunk(format!("data: {error}").as_bytes())
+                    .unwrap()
+                    .is_empty());
+                tx_error.flush().unwrap()
+            } else {
+                tx_error
+                    .process_chunk(format!("data: {error}\n\n").as_bytes())
+                    .unwrap()
+            };
+            let out_str = std::str::from_utf8(&out).unwrap();
+            assert!(!out_str.contains("BytesIO"));
+            let frame = out_str
+                .strip_prefix("data: ")
+                .unwrap()
+                .strip_suffix("\n\ndata: [DONE]\n\n")
+                .unwrap();
+            let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+            assert!(frame["encrypted_abort"].is_string());
+            assert!(frame.get("error").is_none());
+        }
     }
 
     #[test]
@@ -6373,6 +6484,72 @@ data: [DONE]
             msg["reasoning_content"],
             serde_json::Value::String("Step 1 Step 2".into())
         );
+    }
+
+    #[test]
+    fn python_object_tags_are_normalized_in_plain_and_validation_messages() {
+        let body = br#"{"message":"Read <Buffer object at 0x7f1234567890> and <Reader  at\t0xAB12> for <input>"}"#;
+        assert_eq!(
+            parse_upstream_error(body).unwrap().message,
+            "Read <object> and <object> for <input>"
+        );
+        let message = concat!(
+            "<p><Image object mode=RGB size=10x10 at 0x7f1234567890> ",
+            "and <function <lambda> at 0x7f1234567890></p>"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "<p><object> and <object></p>"
+        );
+        let multiline = "<Buffer object\n at 0x1>";
+        assert_eq!(sanitize_validation_errors(multiline), multiline);
+        let message = concat!(
+            "{'type': 'value_error', 'msg': 'Invalid <Reader at 0xABC>', 'input': 1}\n",
+            "Expected <Buffer at 0x123> [type=bytes_type, input_value=1, input_type=int]"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "  value_error: Invalid <object>\n  Expected <object> [type=bytes_type]"
+        );
+    }
+
+    #[test]
+    fn validation_input_is_stripped_before_object_normalization() {
+        let message = concat!(
+            "{'type': 'value_error', 'loc': ('field<',), 'msg': 'Invalid', ",
+            "'input': 'data at 0x1> trailing'}"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "  value_error: Invalid"
+        );
+    }
+
+    #[test]
+    fn normalized_messages_keep_upstream_status_mappings() {
+        for (message, status, expected) in [
+            (
+                "403, message='Forbidden', url='https://example.com/a'",
+                500,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "The request queue is full.",
+                503,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                "URL must be from one of the allowed domains",
+                500,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let info = UpstreamErrorInfo {
+                message: sanitize_validation_errors(&format!("{message} <Reader at 0xAB>")),
+                error_type: "unknown".into(),
+            };
+            assert_eq!(effective_error_status(status, Some(&info), true), expected);
+        }
     }
 
     #[test]

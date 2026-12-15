@@ -170,14 +170,12 @@ async fn chat_completions_post_decrypt(
         },
     )?;
     crate::model_guard::apply_backend_lora(&state, &mut request_json);
-    // First half of `forward_body::prepare`: bounds on sampling fields,
-    // `model` and content parts, and engine-internal fields stripped
-    // (`request_guard.rs`). On the decrypted body, before anything below
-    // reads it. Media inlining runs further down.
-    state
-        .config
-        .request_guard
-        .apply_completion_body(&mut request_json)?;
+    // Apply the shared checks to the decrypted body before computing affinity.
+    crate::forward_body::Rules::Completion.apply(
+        &mut request_json,
+        &state.config.request_guard,
+        &state.config.rejected_content_part_types,
+    )?;
 
     // Repair tool-call `arguments` the engine would refuse (empty, missing,
     // double-encoded, non-object): one odd historical turn must not 400 the
@@ -191,16 +189,6 @@ async fn chat_completions_post_decrypt(
     // nearai/inference-proxy#279.
     crate::response_format::repair_json_schema_response_format(&mut request_json);
 
-    // Reject clearly-bad image inputs (unfetchable / non-image) before forwarding
-    // to the engine, so a flood of dead URLs can't load the model. Runs only when
-    // the request actually contains images; conservative/fail-open otherwise.
-    // See nearai/infra#159, #172.
-    // Refuse modalities this deployment does not serve (e.g. video) with a
-    // deterministic 400 before anything is fetched or dispatched.
-    crate::content_policy::reject_unsupported_content_parts(
-        &request_json,
-        &state.config.rejected_content_part_types,
-    )?;
     // Size bonus on the engine `priority`: needs the plaintext prompt, so it
     // runs here (after decryption and the repairs) and before every branch
     // that forwards the body: the agent loop and the plain proxy path.
@@ -222,11 +210,7 @@ async fn chat_completions_post_decrypt(
         .backend_affinity
         .key_for_chat_request(&request_json, &state.config.model_name);
 
-    // Second half of `forward_body::prepare` (the field rules ran above):
-    // download remote images/audio here and forward `data:` URLs, so the
-    // engine never needs the network (fail closed, off unless
-    // VLLM_PROXY_INLINE_MEDIA=1). Before validation, which then only sees
-    // local `data:` URLs.
+    // Inline media after computing affinity and before validating images.
     crate::media_inline::inline_remote_media(&mut request_json, &state.config.media_inline())
         .await?;
     crate::image_validation::reject_invalid_images(&request_json, &state.config.image_validation())

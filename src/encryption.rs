@@ -151,7 +151,7 @@ impl EncryptionContext {
 }
 
 /// Extract encryption context from request headers using the default minimum version (1).
-/// Both `X-Signing-Algo` and `X-Client-Pub-Key` must be present together, or neither.
+/// Classical profiles use a client key. PQ v4 uses an encapsulated key in the body.
 pub fn extract_encryption_context(
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<EncryptionContext>, AppError> {
@@ -198,7 +198,7 @@ fn parse_encryption_version_header(
 }
 
 /// Extract encryption context from request headers and enforce `min_version`.
-/// Both `X-Signing-Algo` and `X-Client-Pub-Key` must be present together, or neither.
+/// A request must select a single signer and an unambiguous key bundle.
 pub fn extract_encryption_context_with_min_version(
     headers: &axum::http::HeaderMap,
     min_version: u8,
@@ -215,6 +215,8 @@ pub fn extract_encryption_context_with_min_version(
 
     if headers.get_all("x-signing-algo").iter().count() > 1
         || headers.get_all("x-encryption-version").iter().count() > 1
+        || (headers.contains_key("x-gateway-signing-algo")
+            && (headers.contains_key("x-signing-algo") || parsed_version.is_some()))
     {
         return Err(AppError::BadRequest("Ambiguous encryption headers".into()));
     }
@@ -222,6 +224,8 @@ pub fn extract_encryption_context_with_min_version(
         if parsed_version != Some(4)
             || min_version > 4
             || headers.contains_key("x-client-pub-key")
+            || headers.get_all("x-model-pub-key").iter().count() != 1
+            || headers.get_all("x-key-mode").iter().count() != 1
             || headers
                 .get("x-key-mode")
                 .is_none_or(|mode| mode != "ephemeral")

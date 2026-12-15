@@ -187,14 +187,20 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         );
     }
 
-    let mut mixed = send(&pin, profile.name());
-    mixed
-        .headers_mut()
-        .insert("x-client-pub-key", "00".parse().unwrap());
-    assert_eq!(
-        app.clone().oneshot(mixed).await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
+    for (name, value) in [
+        ("x-gateway-signing-algo", profile.name()),
+        ("x-client-pub-key", "00"),
+        ("x-key-mode", "ephemeral"),
+        ("x-model-pub-key", "00"),
+    ] {
+        let mut mixed = send(&pin, profile.name());
+        mixed.headers_mut().append(name, value.parse().unwrap());
+
+        let response = app.clone().oneshot(mixed).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+    }
+
     let stale = send(&[0; 64], profile.name());
     assert_eq!(
         app.clone().oneshot(stale).await.unwrap().status(),

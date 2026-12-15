@@ -1,20 +1,13 @@
-//! Pre-dispatch policy for chat content parts.
-//!
-//! Engines answer an unsupported modality inconsistently: SGLang fetches a
-//! `video_url` (an outbound request from inside the CVM) and then fails with a
-//! decoder error; an intermediate gateway may turn that into a 502. A model
-//! that intentionally does not serve a modality should refuse it up front with
-//! a deterministic 400 and never dispatch the request. Opt-in via
-//! `VLLM_PROXY_REJECTED_CONTENT_PART_TYPES` (comma-separated `type` values such
-//! as `video_url,input_audio,file`); the default is empty, so existing
-//! deployments are unchanged.
+//! Content policy for forwarded JSON bodies. The configured types and their
+//! media keys are checked before media inlining and dispatch.
 
 use serde_json::Value;
 
 use crate::error::AppError;
+use crate::media_refs::{self, MediaKind};
 
-/// Reject the request if any `messages[*].content[*].type` is in `rejected`.
-/// Matching is exact and case-sensitive, like the OpenAI schema itself.
+/// Match explicit types exactly and non-null media keys by modality, even
+/// when the type is missing or different. Report the configured name in both cases.
 pub fn reject_unsupported_content_parts(
     request_json: &Value,
     rejected: &[String],
@@ -22,30 +15,47 @@ pub fn reject_unsupported_content_parts(
     if rejected.is_empty() {
         return Ok(());
     }
-    let Some(messages) = request_json.get("messages").and_then(|m| m.as_array()) else {
-        return Ok(());
+    let too_deep = |_| AppError::BadRequest("The request input is nested too deeply.".into());
+    let check_media = |kind| {
+        if let Some(ty) = rejected.iter().find(|ty| match kind {
+            MediaKind::Video => matches!(ty.as_str(), "video_url" | "video"),
+            MediaKind::Audio => matches!(ty.as_str(), "audio_url" | "input_audio" | "audio"),
+            MediaKind::Image => matches!(ty.as_str(), "image_url" | "input_image" | "image"),
+        }) {
+            return Err(unsupported(ty));
+        }
+        Ok(())
     };
-    for msg in messages {
-        let Some(parts) = msg.get("content").and_then(|c| c.as_array()) else {
-            continue;
-        };
-        for part in parts {
-            let Some(part_type) = part.get("type").and_then(|t| t.as_str()) else {
-                continue;
-            };
-            if rejected.iter().any(|r| r == part_type) {
-                metrics::counter!(
-                    "rejected_content_parts_total",
-                    "part_type" => part_type.to_string()
-                )
-                .increment(1);
-                return Err(AppError::BadRequest(format!(
-                    "Content part type '{part_type}' is not supported by this model."
-                )));
+
+    for part in media_refs::parts(request_json).map_err(too_deep)? {
+        if let Some(ty) = part.obj.get("type").and_then(Value::as_str) {
+            if rejected.iter().any(|r| r == ty) {
+                return Err(unsupported(ty));
             }
+        }
+        for &(key, kind) in media_refs::MEDIA_KEYS {
+            if part.obj.get(key).is_some_and(|v| !v.is_null()) {
+                check_media(kind)?;
+            }
+        }
+        if part.obj.get("input_audio").is_some_and(|v| !v.is_null()) {
+            check_media(MediaKind::Audio)?;
+        }
+        if part.obj.get("file").is_some_and(Value::is_object)
+            && rejected.iter().any(|r| r == "file")
+        {
+            return Err(unsupported("file"));
         }
     }
     Ok(())
+}
+
+fn unsupported(part_type: &str) -> AppError {
+    metrics::counter!("rejected_content_parts_total", "part_type" => part_type.to_string())
+        .increment(1);
+    AppError::BadRequest(format!(
+        "Content part type '{part_type}' is not supported by this model."
+    ))
 }
 
 /// Parse the env value: comma-separated, trimmed, empty entries dropped.
@@ -89,18 +99,99 @@ mod tests {
     }
 
     #[test]
+    fn matches_exact_types_in_batched_inputs() {
+        for &field in media_refs::INPUT_FIELDS {
+            let body = json!({(field): [[{"content": [{"type": "custom"}]}]]});
+            assert!(
+                matches!(
+                    reject_unsupported_content_parts(&body, &["custom".into()]),
+                    Err(AppError::BadRequest(_))
+                ),
+                "{field}"
+            );
+            assert!(reject_unsupported_content_parts(&body, &["Custom".into()]).is_ok());
+        }
+    }
+
+    #[test]
+    fn media_keys_match_the_configured_modality() {
+        for (ty, key) in [
+            ("video_url", "video"),
+            ("video", "video_url"),
+            ("audio_url", "input_audio"),
+            ("input_audio", "audio_url"),
+            ("image_url", "input_image"),
+            ("input_image", "image"),
+            ("image", "image_url"),
+            ("image_url", "image_pil"),
+            ("file", "file"),
+        ] {
+            let body = json!({"input": [{"type": "text", (key): {}}]});
+            let err = reject_unsupported_content_parts(&body, &[ty.into()]).unwrap_err();
+            assert!(
+                matches!(err, AppError::BadRequest(msg) if msg.contains(&format!("'{ty}'"))),
+                "{ty} {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_null_media_fields_and_document_metadata() {
+        let body = json!({
+            "input": [
+                {"text": "hi", "video": null},
+                {"type": "text", "video_url": null},
+                {"type": "text", "input_audio": null},
+                {"audio": {}}
+            ],
+            "documents": [{"title": "doc", "text": "x", "file": "q3.pdf"}]
+        });
+        assert!(reject_unsupported_content_parts(&body, &rejected()).is_ok());
+    }
+
+    #[test]
+    fn counts_reasoning_parts_by_configured_type() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            for (key, part) in [
+                ("reasoning", json!({"type": "video_url"})),
+                (
+                    "reasoning_content",
+                    json!({"video": "http://example.com/v"}),
+                ),
+            ] {
+                let body = json!({"messages": [{"role": "assistant", (key): [part]}]});
+                assert!(reject_unsupported_content_parts(&body, &rejected()).is_err());
+            }
+        });
+        assert!(recorder
+            .handle()
+            .render()
+            .contains(r#"rejected_content_parts_total{part_type="video_url"} 2"#));
+    }
+
+    #[test]
+    fn rejects_excessive_input_depth() {
+        let deep = (0..20).fold(Value::Null, |item, _| json!([item]));
+        assert!(matches!(
+            reject_unsupported_content_parts(&json!({"input": deep}), &rejected()),
+            Err(AppError::BadRequest(_))
+        ));
+    }
+
+    #[test]
     fn allows_text_and_images_and_mentions_of_video() {
         let req = json!({"messages": [
             {"role": "user", "content": [
                 {"type": "text", "text": "this text mentions a video_url but is text"},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
             ]}
-        ]});
+        ], "tools": [{"function": {"parameters": {"properties": {"video": {"type": "string"}}}}}]});
         assert!(reject_unsupported_content_parts(&req, &rejected()).is_ok());
     }
 
     #[test]
-    fn empty_policy_or_no_messages_is_a_noop() {
+    fn empty_policy_or_plain_text_is_a_noop() {
         let req = json!({"messages": [{"role": "user", "content": [{"type": "video_url"}]}]});
         assert!(reject_unsupported_content_parts(&req, &[]).is_ok());
         assert!(reject_unsupported_content_parts(&json!({"prompt": "x"}), &rejected()).is_ok());

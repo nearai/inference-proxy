@@ -531,7 +531,7 @@ pub struct Config {
     /// `16000:10,65536:5,*:0`). `None` (unset or empty) leaves `priority`
     /// exactly as the caller class set it; see `priority.rs`.
     pub priority_size_tiers: Option<crate::priority::SizeTiers>,
-    /// Chat content part `type`s refused with 400 before dispatch
+    /// Content part types and media modalities refused on forwarded JSON routes
     /// (`VLLM_PROXY_REJECTED_CONTENT_PART_TYPES`, e.g. `video_url,input_audio,file`).
     pub rejected_content_part_types: Vec<String>,
     /// The engine-side LoRA adapter this process's `MODEL_NAME` is served by

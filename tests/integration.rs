@@ -18,6 +18,7 @@ struct TestAppOptions {
     dstack_socket_path: String,
     image_validation: bool,
     media_inline: bool,
+    rejected_content_part_types: Vec<String>,
     vllm_data_parallel_size: Option<usize>,
     /// Backend URLs for the pool; empty means "just the mock URL".
     backend_urls: Vec<String>,
@@ -52,6 +53,7 @@ impl Default for TestAppOptions {
             dstack_socket_path: "/var/run/dstack.sock".to_string(),
             image_validation: false,
             media_inline: false,
+            rejected_content_part_types: Vec::new(),
             vllm_data_parallel_size: None,
             backend_urls: Vec::new(),
             backend_conversation_affinity: false,
@@ -264,7 +266,7 @@ fn build_test_app_inner_with_pool(
             .priority_size_tiers
             .as_deref()
             .map(|raw| priority::SizeTiers::parse(raw).unwrap()),
-        rejected_content_part_types: Vec::new(),
+        rejected_content_part_types: options.rejected_content_part_types,
         backend_lora: options.backend_lora.clone(),
         strict_request_model: options.strict_request_model,
         request_guard: Default::default(),
@@ -1714,6 +1716,28 @@ async fn test_upstream_error_passthrough() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body = body_to_json(response).await;
     assert_eq!(body["error"]["message"], "model not found");
+}
+
+#[tokio::test]
+async fn upstream_error_messages_use_a_placeholder_for_python_objects() {
+    let backend = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": {"message": "Cannot read <Buffer object at 0x7f1234567890>", "type": "BadRequestError"}
+        })))
+        .mount(&backend)
+        .await;
+
+    let app = build_test_app(&backend.uri());
+    let (status, body) = post_guarded(
+        &app,
+        "/v1/chat/completions",
+        &serde_json::json!({"messages": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["message"], "Cannot read <object>");
+    assert_eq!(body["error"]["type"], "BadRequestError");
 }
 
 // ---- Payload too large ----
@@ -12684,6 +12708,119 @@ async fn structured_output_patterns_are_bounded_on_chat_and_completions() {
 }
 
 // ---- Media on every forwarding route ----
+
+#[tokio::test]
+async fn forwarded_routes_apply_video_policy_by_key_before_inlining() {
+    use routes::{ClientBody, POST_ROUTES};
+    use serde_json::json;
+
+    let backend = start_media_backend().await;
+    let app = build_test_app_inner(
+        &backend.uri(),
+        TestAppOptions {
+            rejected_content_part_types: vec!["video_url".into()],
+            image_validation: true,
+            media_inline: true,
+            ..Default::default()
+        },
+    );
+    let image = json!({"image_url": format!("{}/media/a.png", backend.uri())});
+    for part in [
+        json!({"video_url": {"url": "https://example.com/video.mp4"}}),
+        json!({"video": "data:video/mp4;base64,AA=="}),
+        json!({"type": "text", "uuid": "v1", "video_url": {"url": "data:video/mp4;base64,AA=="}}),
+        json!({"type": "text", "uuid": "v1", "video": "data:video/mp4;base64,AA=="}),
+    ] {
+        for route in POST_ROUTES
+            .iter()
+            .filter(|r| r.body == ClientBody::Forwarded)
+        {
+            let body = match route.path {
+                routes::ROUTE_CHAT_COMPLETIONS => {
+                    json!({"messages": [{"role": "user", "content": [image, part]}]})
+                }
+                routes::ROUTE_RERANK => json!({"query": "q", "documents": [[part]]}),
+                routes::ROUTE_SCORE => json!({"data_1": "q", "data_2": [{"content": [part]}]}),
+                routes::ROUTE_EMBEDDINGS | routes::ROUTE_PRIVACY_CLASSIFY => {
+                    json!({"input": [image, part]})
+                }
+                _ => json!({"prompt": [part]}),
+            };
+            let (status, response) = post_guarded(&app, route.path, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", route.path);
+            assert_eq!(
+                response["error"]["message"],
+                "Content part type 'video_url' is not supported by this model.",
+                "{}",
+                route.path
+            );
+        }
+    }
+    assert_eq!(requests_seen(&backend).await, 0);
+}
+
+#[tokio::test]
+async fn embeddings_apply_video_policy_to_plaintext_and_e2ee_v4_input() {
+    use encryption::{v4::encrypt_request_envelope_for_client, EncryptionAlgo, Endpoint};
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let backend = start_any_post_backend().await;
+    let app = build_test_app_inner(
+        &backend.uri(),
+        TestAppOptions {
+            rejected_content_part_types: vec!["video_url".into()],
+            ..Default::default()
+        },
+    );
+    let body = json!({"model": "test-model", "input": [{"video": "data:video/mp4;base64,AA=="}]});
+    let (status, response) = post_guarded(&app, routes::ROUTE_EMBEDDINGS, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["error"]["type"], "bad_request");
+
+    let client = test_client_signing_pair().ed25519;
+    let (encrypted, _) = encrypt_request_envelope_for_client(
+        &body,
+        Endpoint::Embeddings,
+        "test-model",
+        false,
+        EncryptionAlgo::Ed25519,
+        &test_signing_pair().ed25519.signing_address_bytes,
+        &client.signing_address_bytes,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        [1; 16],
+    )
+    .unwrap();
+    let request = || {
+        Request::post(routes::ROUTE_EMBEDDINGS)
+            .header(auth_header().0, auth_header().1)
+            .header("content-type", "application/json")
+            .header("x-signing-algo", "ed25519")
+            .header("x-client-pub-key", &client.signing_public_key)
+            .header("x-encryption-version", "4")
+            .body(Body::from(
+                json!({"model": "test-model", "encrypted_request": encrypted}).to_string(),
+            ))
+            .unwrap()
+    };
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_to_json(response).await["error"]["message"],
+        "Invalid encrypted request"
+    );
+    assert_eq!(requests_seen(&backend).await, 0);
+
+    let allowed = build_test_app(&backend.uri())
+        .oneshot(request())
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(requests_seen(&backend).await, 1);
+}
 
 const MEDIA_PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, b'I', b'H', b'D', b'R', 0, 0, 0,

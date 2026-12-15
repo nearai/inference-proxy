@@ -76,12 +76,17 @@ static VALIDATION_MSG_RE: std::sync::LazyLock<regex::Regex> =
 static PYDANTIC_V2_TYPE_RE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"type=(\w+)").unwrap());
 
+/// Regex to match Python object representations with a hexadecimal address.
+static PYTHON_OBJECT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"<(?:[^<>\r\n]|<[^<>\r\n]*>)+[ \t]+at[ \t]+0x[0-9a-fA-F]+>").unwrap()
+});
+
 /// Sanitize validation error messages to prevent leaking user conversation content.
 ///
 /// Backend validation errors (from SGLang/vLLM) include `'input'` and `'ctx'` fields
 /// containing the original request data, which may include user messages, AI responses,
-/// and other sensitive conversation content. This function strips those fields while
-/// preserving useful error type and message information.
+/// and other sensitive conversation content. This function strips those fields and
+/// normalizes Python object representations while preserving useful error types and messages.
 pub fn sanitize_validation_errors(message: &str) -> String {
     // Check for sensitive fields in both Python dict format ('input':, 'ctx':)
     // and pydantic v2 format (input_value=, input_type=)
@@ -90,10 +95,12 @@ pub fn sanitize_validation_errors(message: &str) -> String {
         message.contains("input_value=") || message.contains("input_type=");
 
     if !has_python_dict_fields && !has_pydantic_v2_fields {
-        return message.to_string();
+        return PYTHON_OBJECT_RE
+            .replace_all(message, "<object>")
+            .into_owned();
     }
 
-    message
+    let sanitized = message
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -147,7 +154,10 @@ pub fn sanitize_validation_errors(message: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    PYTHON_OBJECT_RE
+        .replace_all(&sanitized, "<object>")
+        .into_owned()
 }
 
 /// Render an upstream URL for logs without caller-controlled credential/query data.
@@ -6373,6 +6383,72 @@ data: [DONE]
             msg["reasoning_content"],
             serde_json::Value::String("Step 1 Step 2".into())
         );
+    }
+
+    #[test]
+    fn python_object_tags_are_normalized_in_plain_and_validation_messages() {
+        let body = br#"{"message":"Read <Buffer object at 0x7f1234567890> and <Reader  at\t0xAB12> for <input>"}"#;
+        assert_eq!(
+            parse_upstream_error(body).unwrap().message,
+            "Read <object> and <object> for <input>"
+        );
+        let message = concat!(
+            "<p><Image object mode=RGB size=10x10 at 0x7f1234567890> ",
+            "and <function <lambda> at 0x7f1234567890></p>"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "<p><object> and <object></p>"
+        );
+        let multiline = "<Buffer object\n at 0x1>";
+        assert_eq!(sanitize_validation_errors(multiline), multiline);
+        let message = concat!(
+            "{'type': 'value_error', 'msg': 'Invalid <Reader at 0xABC>', 'input': 1}\n",
+            "Expected <Buffer at 0x123> [type=bytes_type, input_value=1, input_type=int]"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "  value_error: Invalid <object>\n  Expected <object> [type=bytes_type]"
+        );
+    }
+
+    #[test]
+    fn validation_input_is_stripped_before_object_normalization() {
+        let message = concat!(
+            "{'type': 'value_error', 'loc': ('field<',), 'msg': 'Invalid', ",
+            "'input': 'data at 0x1> trailing'}"
+        );
+        assert_eq!(
+            sanitize_validation_errors(message),
+            "  value_error: Invalid"
+        );
+    }
+
+    #[test]
+    fn normalized_messages_keep_upstream_status_mappings() {
+        for (message, status, expected) in [
+            (
+                "403, message='Forbidden', url='https://example.com/a'",
+                500,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "The request queue is full.",
+                503,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                "URL must be from one of the allowed domains",
+                500,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let info = UpstreamErrorInfo {
+                message: sanitize_validation_errors(&format!("{message} <Reader at 0xAB>")),
+                error_type: "unknown".into(),
+            };
+            assert_eq!(effective_error_status(status, Some(&info), true), expected);
+        }
     }
 
     #[test]

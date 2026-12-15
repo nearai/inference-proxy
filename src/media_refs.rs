@@ -1,7 +1,7 @@
 //! Where media references live in a request body.
 //!
-//! One walker, shared by the URL-scheme rule (`request_guard.rs`) and media
-//! inlining (`media_inline.rs`), so both see the same items on every route.
+//! The URL-scheme rule (`request_guard.rs`), content policy (`content_policy.rs`)
+//! and media inlining (`media_inline.rs`) share one walker across all routes.
 //!
 //! The engines accept media in several shapes, and the walker finds all of
 //! them by key rather than by a part's `type` (vLLM picks a part's media from

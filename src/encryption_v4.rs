@@ -284,6 +284,8 @@ pub struct V4Session {
     pub outer_stream: bool,
     pub rerank_options: V4RerankOptions,
     pub(crate) ephemeral_signer: Option<EphemeralSigner>,
+    pub(crate) pq_receiver: Option<Arc<crate::pq_v4::Receiver>>,
+    pub(crate) endpoint_path: &'static str,
     replay_guard: Arc<Mutex<Option<ReplayNonceGuard>>>,
 }
 
@@ -390,6 +392,7 @@ fn is_enabled_auto_redact(value: Option<&Value>) -> bool {
 
 fn algo_suite_id(algo: EncryptionAlgo) -> u8 {
     match algo {
+        EncryptionAlgo::Pq(profile) => profile.suite(),
         EncryptionAlgo::Ecdsa => 0x01,
         EncryptionAlgo::Ed25519 => 0x02,
     }
@@ -707,8 +710,33 @@ fn decrypt_request_envelope_at(
     let raw_bytes = hex::decode(&encrypted_hex)
         .map_err(|_| AppError::BadRequest("Encrypted field is not valid hex".to_string()))?;
     let aad = build_request_aad(ctx, path, &outer_model, outer_stream)?;
-    let (frame, req_shared_secret) =
-        decrypt_request_raw(&raw_bytes, ctx, signing, ephemeral_signer.as_ref(), &aad)?;
+    let (frame, req_shared_secret, pq_receiver) = if let EncryptionAlgo::Pq(profile) = ctx.algo {
+        let Some(EphemeralSigner::Pq(keys, selected)) = ephemeral_signer.as_ref() else {
+            return Err(AppError::EphemeralModelKeyUnavailable);
+        };
+        let bundle = keys
+            .bundle(profile, &outer_model)
+            .map_err(AppError::Internal)?;
+        if profile != *selected || ctx.client_pub_key != bundle {
+            return Err(AppError::StaleModelKey {
+                fingerprint: hex::encode(
+                    Sha256::new_with_prefix([profile.suite()])
+                        .chain_update(&ctx.client_pub_key)
+                        .finalize(),
+                ),
+            });
+        }
+        let (frame, receiver) = keys.open(&raw_bytes, &aad)?;
+        let mut cache_secret = [0; 32];
+        receiver
+            .export(b"nearai-e2ee-cache-v4", &mut cache_secret)
+            .map_err(|_| AppError::Internal(anyhow::anyhow!("HPKE export failed")))?;
+        (frame, cache_secret, Some(receiver))
+    } else {
+        let (frame, secret) =
+            decrypt_request_raw(&raw_bytes, ctx, signing, ephemeral_signer.as_ref(), &aad)?;
+        (frame, secret, None)
+    };
 
     let (client_unix_secs, request_nonce, inner_bytes) = unpad_request_frame(&frame)?;
 
@@ -815,6 +843,8 @@ fn decrypt_request_envelope_at(
     Ok(V4Session {
         request_nonce,
         request_shared_secret: req_shared_secret,
+        pq_receiver,
+        endpoint_path: path,
         outer_stream,
         rerank_options,
         ephemeral_signer,
@@ -830,6 +860,7 @@ struct V4ResponseState {
     request_nonce: [u8; 16],
     response_salt: [u8; 16],
     response_key: [u8; 32],
+    base_nonce: Option<[u8; 12]>,
     endpoint: Endpoint,
     endpoint_path: &'static str,
     outer_stream: bool,
@@ -849,13 +880,35 @@ impl V4ResponseState {
         let path = endpoint_path(endpoint)?;
         let mut response_salt = [0u8; 16];
         rand::rng().fill_bytes(&mut response_salt);
-        let response_key = derive_response_key(
-            &session.request_shared_secret,
-            &response_salt,
-            suite_id,
-            &canonical_reply_key,
-            &session.request_nonce,
-        )?;
+        let (response_key, base_nonce) = match &session.pq_receiver {
+            Some(receiver) => {
+                let key = crate::pq_v4::export(
+                    receiver,
+                    b"nearai-e2ee-response-key-v4\0",
+                    suite_id,
+                    &session.request_nonce,
+                    &response_salt,
+                )?;
+                let nonce = crate::pq_v4::export(
+                    receiver,
+                    b"nearai-e2ee-response-nonce-v4\0",
+                    suite_id,
+                    &session.request_nonce,
+                    &response_salt,
+                )?;
+                (key, Some(nonce))
+            }
+            None => (
+                derive_response_key(
+                    &session.request_shared_secret,
+                    &response_salt,
+                    suite_id,
+                    &canonical_reply_key,
+                    &session.request_nonce,
+                )?,
+                None,
+            ),
+        };
         Ok(Self {
             algo: ctx.algo,
             suite_id,
@@ -863,6 +916,7 @@ impl V4ResponseState {
             request_nonce: session.request_nonce,
             response_salt,
             response_key,
+            base_nonce,
             endpoint,
             endpoint_path: path,
             outer_stream: session.outer_stream,
@@ -895,6 +949,20 @@ impl V4ResponseState {
             is_final,
         );
         let ciphertext = match self.algo {
+            EncryptionAlgo::Pq(_) => {
+                let nonce = self.base_nonce.ok_or_else(|| {
+                    AppError::Internal(anyhow::anyhow!("Missing response binding"))
+                })?;
+                return crate::pq_v4::seal_response(
+                    &self.response_key,
+                    nonce,
+                    &self.response_salt,
+                    chunk_seq,
+                    &frame,
+                    &aad,
+                )
+                .map(hex::encode);
+            }
             EncryptionAlgo::Ed25519 => {
                 nacl_v2::encrypt_symmetric(&frame, &self.response_key, &self.response_salt, &aad)
             }
@@ -1262,6 +1330,9 @@ pub fn encrypt_request_envelope_for_client(
     let aad = build_request_aad(&ctx, path, outer_model, outer_stream)?;
 
     let (blob, shared_secret) = match algo {
+        EncryptionAlgo::Pq(_) => {
+            return Err(AppError::BadRequest("PQ requires an HPKE context".into()))
+        }
         EncryptionAlgo::Ed25519 => {
             let model_ed: [u8; 32] = model_pub_key
                 .try_into()
@@ -1363,6 +1434,9 @@ pub fn decrypt_response_payload_for_client(
     let raw = hex::decode(encrypted_hex)
         .map_err(|_| AppError::BadRequest("Encrypted field is not valid hex".to_string()))?;
     let nonce_len = match algo {
+        EncryptionAlgo::Pq(_) => {
+            return Err(AppError::BadRequest("PQ requires an HPKE context".into()))
+        }
         EncryptionAlgo::Ecdsa => 12,
         EncryptionAlgo::Ed25519 => 24,
     };
@@ -1398,6 +1472,9 @@ pub fn decrypt_response_payload_for_client(
         is_final,
     );
     let frame = match algo {
+        EncryptionAlgo::Pq(_) => {
+            return Err(AppError::BadRequest("PQ requires an HPKE context".into()))
+        }
         EncryptionAlgo::Ed25519 => {
             use chacha20poly1305::{
                 aead::{Aead, KeyInit, Payload},
@@ -1707,6 +1784,7 @@ mod tests {
             );
             let ct = hex::decode(json_resp["ciphertext_hex"].as_str().unwrap()).unwrap();
             let frame = match algo {
+                EncryptionAlgo::Pq(_) => panic!("expected classical test vector"),
                 EncryptionAlgo::Ecdsa => {
                     ecies::decrypt_symmetric(&ct, &resp_key, &resp_aad).unwrap()
                 }
@@ -1765,6 +1843,7 @@ mod tests {
                 assert_eq!(hex::encode(&aad), ev["aad_hex"].as_str().unwrap());
                 let ev_ct = hex::decode(ev["ciphertext_hex"].as_str().unwrap()).unwrap();
                 let ev_frame = match algo {
+                    EncryptionAlgo::Pq(_) => panic!("expected classical test vector"),
                     EncryptionAlgo::Ecdsa => {
                         ecies::decrypt_symmetric(&ev_ct, &sse_resp_key, &aad).unwrap()
                     }
@@ -1795,6 +1874,7 @@ mod tests {
                 assert_eq!(hex::encode(&aad), entry["aad_hex"].as_str().unwrap());
                 let entry_ct = hex::decode(entry["ciphertext_hex"].as_str().unwrap()).unwrap();
                 let entry_frame = match algo {
+                    EncryptionAlgo::Pq(_) => panic!("expected classical test vector"),
                     EncryptionAlgo::Ecdsa => {
                         ecies::decrypt_symmetric(&entry_ct, &sse_resp_key, &aad).unwrap()
                     }
@@ -1839,6 +1919,8 @@ mod tests {
         let guard = cache.reserve(&ctx.client_pub_key, &[9u8; 16]).unwrap();
         let session = V4Session {
             request_nonce: [9u8; 16],
+            pq_receiver: None,
+            endpoint_path: "/v1/images/generations",
             request_shared_secret: [7u8; 32],
             outer_stream: false,
             rerank_options: V4RerankOptions::default(),

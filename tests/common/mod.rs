@@ -4,6 +4,8 @@ use axum::middleware;
 
 use vllm_proxy_rs::*;
 
+pub(crate) const TEST_TOKEN: &str = "test-token";
+
 #[derive(Default)]
 pub(crate) struct TestAppOptions {
     pub(crate) cloud_api_url: Option<String>,
@@ -41,7 +43,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
     let config = config::Config {
         replica_state: None,
         model_name: "test-model".to_string(),
-        tokens: vec!["test-token".to_string()],
+        tokens: vec![TEST_TOKEN.to_string()],
         token_labels: vec![],
         vllm_base_url: mock_url.to_string(),
         chat_completions_url: format!("{base}/v1/chat/completions"),
@@ -150,6 +152,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
             options.ephemeral_signer.map(|signer| {
                 let mut signers = signing::EphemeralSigners::generate();
                 match signer {
+                    signing::EphemeralSigner::Pq(keys, _) => signers.pq = keys,
                     signing::EphemeralSigner::Ed25519(key) => signers.ed25519 = key,
                     signing::EphemeralSigner::Ecdsa(key) => signers.ecdsa = key,
                 }

@@ -26,7 +26,6 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
 use crate::auth::RequireAuth;
@@ -37,6 +36,7 @@ use crate::proxy::{
     extract_json_error, make_usage_reporter, normalize_chat_chunk, record_completed_request,
     report_stream_usage_on_finalize, tenant_context_label, StreamingGuard,
 };
+use crate::signing::BodyHasher;
 use crate::{AppState, TracingIds};
 
 pub const WEB_CONTEXT_SEARCH_TOOL_NAME: &str = "web_context_search";
@@ -113,7 +113,7 @@ pub fn web_context_search_count(request_json: &Value) -> Result<Option<u32>, Str
 /// - `state.config.web_context_search_url` and `..._api_key` are set
 /// - `count` comes from `web_context_search_count`
 ///
-/// `request_hash` is the SHA-256 of the original wire body, used unchanged in
+/// `request_hash` is the profile-specific digest of the original wire body, used unchanged in
 /// the signed text — signature semantics match the non-loop path.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_chat_completion(
@@ -262,6 +262,7 @@ pub async fn run_chat_completion(
         };
         let mut terminal_emitted = false;
         let outcome = drive_loop(
+            signing.body_hasher(),
             LoopCtx {
                 client: &http_client,
                 upstream_url: &upstream_url,
@@ -337,9 +338,8 @@ pub async fn run_chat_completion(
                     warn!("Agent loop completed without observing a chat id; skipping signature");
                     return;
                 };
-                let response_sha256 = hex::encode(result.hasher.finalize());
-                let text = format!("{model_name}:{request_hash}:{response_sha256}");
-                match signing.sign_chat(&text) {
+                let response_digest = result.hasher.finish();
+                match signing.sign_digests(&model_name, &request_hash, &response_digest) {
                     Ok(signed) => match serde_json::to_string(&signed) {
                         Ok(signed_json) => {
                             cache.set_chat(
@@ -380,7 +380,7 @@ pub async fn run_chat_completion(
                         } => (Some(status.as_u16()), error_type.as_str()),
                         _ => (Some(502), "upstream_error"),
                     };
-                    let mut dummy_hasher = Sha256::new();
+                    let mut dummy_hasher = signing.body_hasher();
                     let _ = emit_v4_abort(
                         &tx,
                         &mut dummy_hasher,
@@ -550,7 +550,7 @@ impl UsageTally {
 
 struct LoopResult {
     chat_id: Option<String>,
-    hasher: Sha256,
+    hasher: BodyHasher,
     iterations: u32,
     terminated_by: &'static str,
     /// True only if the loop closed cleanly (model stop / max_iterations
@@ -560,13 +560,13 @@ struct LoopResult {
 }
 
 async fn drive_loop(
+    mut hasher: BodyHasher,
     ctx: LoopCtx<'_>,
     first_stream: crate::proxy::UpstreamByteStream,
     usage: &mut UsageTally,
     last_meta: &mut crate::encryption::StreamEndMetadata,
     terminal_emitted: &mut bool,
 ) -> Result<LoopResult, AppError> {
-    let mut hasher = Sha256::new();
     let mut chat_id: Option<String> = None;
     let mut model_echo: Option<String> = None;
     let mut created: Option<i64> = None;
@@ -1023,7 +1023,7 @@ fn parse_query(arguments: &str) -> Option<String> {
 
 struct IterCtx<'a> {
     tx: &'a tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    hasher: &'a mut Sha256,
+    hasher: &'a mut BodyHasher,
     chunk_transform: Option<&'a ChunkTransform>,
     stream_end_transform: Option<&'a crate::encryption::StreamEndTransform>,
     last_meta: &'a mut crate::encryption::StreamEndMetadata,
@@ -1518,7 +1518,7 @@ async fn send_upstream(
 async fn emit_tool_result_chunk(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     chunk_transform: Option<&ChunkTransform>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     chat_id: Option<&str>,
     model: Option<&str>,
     created: Option<i64>,
@@ -1569,7 +1569,7 @@ async fn emit_tool_result_chunk(
 async fn emit_synthetic_error_chunk(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     chunk_transform: Option<&ChunkTransform>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     chat_id: Option<&str>,
     model: Option<&str>,
     created: Option<i64>,
@@ -1612,7 +1612,7 @@ async fn emit_synthetic_error_chunk(
 async fn emit_max_iterations_terminator(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     chunk_transform: Option<&ChunkTransform>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     chat_id: Option<&str>,
     model: Option<&str>,
     created: Option<i64>,
@@ -1648,7 +1648,7 @@ async fn emit_max_iterations_terminator(
 #[allow(clippy::too_many_arguments)]
 async fn emit_v4_abort(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     stream_end_transform: Option<&crate::encryption::StreamEndTransform>,
     meta: &crate::encryption::StreamEndMetadata,
     terminal_emitted: &mut bool,
@@ -1672,7 +1672,7 @@ async fn emit_v4_abort(
 
 async fn forward_done(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     stream_end_transform: Option<&crate::encryption::StreamEndTransform>,
     terminal_emitted: &mut bool,
     chat_id: Option<&str>,

@@ -268,6 +268,7 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
     // Pre-populate cache
     let report = types::AttestationReport {
+        encryption_public_key: None,
         key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890".to_string(),
@@ -308,6 +309,7 @@ fn bench_attestation_cache_operations(c: &mut Criterion) {
 
 fn bench_attestation_report_serialization(c: &mut Criterion) {
     let report = types::AttestationReport {
+        encryption_public_key: None,
         key_mode: None,
         model_name: "bench-model".to_string(),
         signing_address: "0xabcdef1234567890abcdef1234567890abcdef12".to_string(),

@@ -505,7 +505,8 @@ async fn json_passthrough_encrypted(
         if let Some(ctx) = enc_ctx {
             let is_v4 = ctx.version == 4;
             // Hash original client-sent body before decryption for signatures
-            let original_hash = hex::encode(sha2::Sha256::digest(&request_body));
+            let original_hash =
+                super::chat::resolve_request_hash_for_signing(&request_body, Some(&ctx));
             let mut request_json = proxy::parse_json_object(&request_body)?;
             if !is_v4 {
                 validate_rerank_document_count(endpoint, &request_json)?;
@@ -588,7 +589,8 @@ async fn json_passthrough_encrypted(
             )
             .await?;
             if with_lora || changed {
-                let original_hash = hex::encode(sha2::Sha256::digest(&request_body));
+                let original_hash =
+                    super::chat::resolve_request_hash_for_signing(&request_body, None);
                 if with_lora {
                     crate::model_guard::apply_backend_lora(&state, &mut request_json);
                 }

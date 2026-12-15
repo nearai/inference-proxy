@@ -40,7 +40,10 @@ pub async fn completions(
     )?;
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
-    let original_request_hash = Some(resolve_request_hash_for_signing(&request_body));
+    let original_request_hash = Some(resolve_request_hash_for_signing(
+        &request_body,
+        enc_ctx.as_ref(),
+    ));
 
     // Decrypt request payload before mutating proxy-controlled fields (see chat route).
     let active_enc = match enc_ctx {

@@ -2,9 +2,9 @@
 
 E2EE encrypts inference requests to the attested model key. In v1-v3, responses
 are encrypted to the client's reply public key; in v4, responses are encrypted
-with a per-execution symmetric key derived via HKDF-SHA256 from the retained
-request ECDH shared secret and a fresh `response_salt`, with the canonical reply
-public key authenticated as context. Version 4 wraps the full request JSON
+with a per-execution symmetric key. Classical profiles derive it from the
+request ECDH shared secret. Post-quantum profiles export it from the HPKE
+context. Both bind a fresh `response_salt`. Version 4 wraps the full request JSON
 inside a single Padme-padded authenticated envelope, binds every response chunk
 to the request nonce and sequence index, and emits an authenticated terminal SSE
 frame to prevent truncation. Version 3 remains supported for field-level
@@ -14,10 +14,10 @@ encryption.
 
 ### Request envelope and headers
 
-Send `X-Signing-Algo` (`ecdsa` or `ed25519`), `X-Client-Pub-Key`, and
-`X-Encryption-Version: 4`. The proxy does not read `X-Model-Pub-Key`; a router in
-front of it may require it. Sending `X-Encryption-Version: 4` without
-`X-Signing-Algo` and `X-Client-Pub-Key` is rejected with `400 Bad Request`.
+Send `X-Encryption-Version: 4` and an explicit `X-Signing-Algo`. Classical
+profiles (`ecdsa`, `ed25519`) require `X-Client-Pub-Key`. Ephemeral mode
+also requires `X-Model-Pub-Key`. The PQ profiles below use a bundle pin
+and omit the client public key.
 
 The outer JSON body is restricted to a strict allowlist; unknown or extra
 top-level keys are rejected with `400 Bad Request`:
@@ -31,6 +31,9 @@ Multipart uploads (`/v1/images/edits`, `/v1/audio/transcriptions`) are rejected
 with `400 Bad Request` under `X-Encryption-Version: 4`.
 
 ### Ephemeral model key mode
+
+The following section describes classical ephemeral keys. For X-Wing and
+ML-DSA, see [post-quantum ephemeral model keys](#post-quantum-ephemeral-model-keys).
 
 TEE proxies automatically generate an Ed25519 signer and an ECDSA signer in
 memory at startup. Each key lives for the lifetime of the process. Ephemeral
@@ -101,6 +104,52 @@ retrieval before terminating the process.
 A later compromise of the live process key can expose captures from that
 process's lifetime. This mode does not provide per-request forward secrecy.
 
+### Post-quantum ephemeral model keys
+
+Select `ml-dsa-65` (suite byte 3) or `ml-dsa-87` (suite byte 4) explicitly
+for attestation, inference and receipt lookup. Both require ephemeral mode.
+The process generates one X-Wing key and a separate signing key for each
+profile. A restart invalidates the pins. The client must authenticate the quote
+and validate its policy before using either key.
+
+Decode both hex keys in the report. The X-Wing `encryption_public_key` is
+1216 bytes. The ML-DSA `signing_public_key` is 1952 or 2592 bytes respectively.
+The signing address is the lowercase hex SHA-512 digest of the signing key's
+public bytes. Compute the following with UTF-8 strings and byte lengths.
+
+```text
+domain = "nearai-ephemeral-xwing-" || signing_algo || "-model-key-v1" || 0x00
+keys = domain || encryption_public_key || signing_public_key || u32be(len(model)) || model
+tls = 0x00 or (0x01 || SHA256(peer SPKI))
+report_data = SHA512(keys || tls || caller_nonce_32)
+bundle = SHA512("nearai-e2ee-bundle-v1" || 0x00 || keys)
+X-Model-Pub-Key = hex(suite_id_u8 || bundle)
+```
+
+Use the raw 64-byte bundle in place of the canonical reply public key in
+both v4 AADs. Use HPKE Base with X-Wing (KEM 0x647a, hpke 0.14.1),
+HKDF-SHA256 and AES-256-GCM. Use request AAD for both HPKE info and
+the first seal operation. Hex-encode the 1120-byte encapsulation followed
+by the sealed v4 frame as `encrypted_request`.
+
+Export a 32-byte response key and a 12-byte base nonce from this context.
+Each exporter context concatenates the respective label
+(`nearai-e2ee-response-key-v4` or `nearai-e2ee-response-nonce-v4`),
+a zero byte, suite byte, request nonce and response salt. XOR the final
+eight nonce bytes with the big-endian frame sequence starting at zero.
+Use AES-256-GCM with the v4 response AAD. Each hex blob contains the
+16-byte salt followed by ciphertext and tag. The nonce is implicit.
+
+After completion, verify one pure ML-DSA signature over a compact UTF-8
+JSON array with the following ordered fields. Use lowercase hex for binary
+values. Hash the exact encrypted bodies including all SSE delimiters.
+
+```text
+"nearai-e2ee-receipt-v1", signing_algo, signing_address, hex(bundle),
+hex(request_nonce_16), endpoint_path, model, stream_boolean, "success",
+hex(SHA512(request_body)), hex(SHA512(response_body))
+```
+
 ### Request framing, padding, and AAD
 
 The plaintext inside `encrypted_request` is a binary frame padded with zero
@@ -135,7 +184,7 @@ frame = 0x04
   `return_prompt_text`, or any non-null `prompt_logprobs`) are rejected with
   `400 Bad Request` using a generic sanitized error message.
 
-Request AEAD uses the same cipher suites and HKDF info labels as Version 3
+Classical request AEAD uses the same cipher suites and HKDF info labels as Version 3
 (`0x01` ECDSA / AES-256-GCM, `0x02` Ed25519 / XChaCha20-Poly1305) with:
 
 ```text
@@ -149,7 +198,7 @@ Request AAD = UTF8("nearai-e2ee-request-v4")
 
 ### Response key derivation, framing, padding, and AAD
 
-For each v4 response execution, the model TEE generates a fresh 16-byte
+For each classical v4 response execution, the model TEE generates a fresh 16-byte
 `response_salt` and derives one 32-byte symmetric key from the request's
 32-byte ECDH shared secret:
 
@@ -167,7 +216,7 @@ resp_key = HKDF-SHA256(
 )
 ```
 
-Every v4 response ciphertext wire blob has layout:
+Each classical v4 response ciphertext blob has layout:
 
 ```text
 [response_salt (16 bytes)][nonce (12 bytes ECDSA / 24 bytes Ed25519)][ciphertext + tag]

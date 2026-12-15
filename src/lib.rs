@@ -23,6 +23,7 @@ pub mod media_refs;
 pub mod metrics_middleware;
 pub mod model_guard;
 pub mod ohttp_gateway;
+pub mod pq_v4;
 pub mod priority;
 pub mod prompt_estimate;
 pub mod proxy;

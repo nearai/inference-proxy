@@ -1082,7 +1082,7 @@ pub struct ProxyOpts {
     pub usage_reporter: Option<UsageReporter>,
     /// What kind of usage to extract from the response.
     pub usage_type: UsageType,
-    /// Pre-computed SHA-256 hex hash of the original request body.
+    /// Pre-computed receipt digest of the original request body.
     /// When set, this hash is used in the signature instead of hashing the
     /// (possibly decrypted/modified) body that is forwarded to the backend.
     /// This matches the Python proxy behavior where signatures cover the
@@ -1538,7 +1538,7 @@ async fn proxy_json_request_inner(
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
     // Hash the ORIGINAL request body for signing (before we inject stream: true).
-    let request_sha256 = opts
+    let request_digest = opts
         .request_hash
         .take()
         .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
@@ -1855,14 +1855,13 @@ async fn proxy_json_request_inner(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, &request_digest, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &chat_id,
@@ -2664,7 +2663,7 @@ async fn proxy_streaming_request_inner(
     request_body: Vec<u8>,
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
-    let request_sha256 = opts
+    let request_digest = opts
         .request_hash
         .take()
         .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
@@ -2768,7 +2767,7 @@ async fn proxy_streaming_request_inner(
         let _backend_guard = backend_guard;
 
         let mut byte_stream = std::pin::pin!(byte_stream);
-        let mut hasher = Sha256::new();
+        let mut hasher = signing.body_hasher();
         let mut parser = SseParser::new();
         let mut upstream_error = false;
         let mut error_event_seen = false;
@@ -3026,35 +3025,35 @@ async fn proxy_streaming_request_inner(
 
         // Only sign and cache for a fully completed stream
         if completed_cleanly {
-            let response_sha256 = hex::encode(hasher.finalize());
+            let response_digest = hasher.finish();
             if let Some(ref id) = parser.chat_id {
-                let text = format!("{model_name}:{request_sha256}:{response_sha256}");
-                let signature_cached = match signing.sign_chat(&text) {
-                    Ok(signed) => match serde_json::to_string(&signed) {
-                        Ok(signed_json) => {
-                            cache.set_chat(
-                                id,
-                                &signed_json,
-                                signature_owner(usage_reporter.as_ref()),
-                            );
-                            true
-                        }
+                let signature_cached =
+                    match signing.sign_digests(&model_name, &request_digest, &response_digest) {
+                        Ok(signed) => match serde_json::to_string(&signed) {
+                            Ok(signed_json) => {
+                                cache.set_chat(
+                                    id,
+                                    &signed_json,
+                                    signature_owner(usage_reporter.as_ref()),
+                                );
+                                true
+                            }
+                            Err(_) => {
+                                error!(
+                                    error_kind = "serialization",
+                                    "Failed to serialize streaming signature"
+                                );
+                                false
+                            }
+                        },
                         Err(_) => {
                             error!(
-                                error_kind = "serialization",
-                                "Failed to serialize streaming signature"
+                                error_kind = "signing",
+                                "Signing failed for streaming response"
                             );
                             false
                         }
-                    },
-                    Err(_) => {
-                        error!(
-                            error_kind = "signing",
-                            "Signing failed for streaming response"
-                        );
-                        false
-                    }
-                };
+                    };
 
                 if signature_cached {
                     let (input_tokens, output_tokens) = parser.usage.unwrap_or((0, 0));
@@ -3706,14 +3705,13 @@ async fn proxy_multipart_request_inner(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, request_sha256, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &response_id,
@@ -3870,14 +3868,13 @@ pub(crate) async fn sign_and_cache_json_response(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, request_sha256, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &chat_id,

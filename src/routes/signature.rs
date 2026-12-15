@@ -41,6 +41,15 @@ pub async fn signature(
     let signing_algo = query.signing_algo.as_deref().unwrap_or("ecdsa");
 
     let (signature, signing_address) = match signing_algo {
+        "ml-dsa-65" | "ml-dsa-87" => {
+            let pq = signed
+                .pq
+                .filter(|sig| sig.signing_algo == signing_algo)
+                .ok_or_else(|| {
+                    AppError::NotFound("Requested signature algorithm is unavailable".into())
+                })?;
+            (pq.signature, pq.signing_address)
+        }
         "ecdsa" => signed
             .signature_ecdsa
             .zip(signed.signing_address_ecdsa)
@@ -55,7 +64,7 @@ pub async fn signature(
             })?,
         _ => {
             return Err(AppError::BadRequest(
-                "Invalid signing algorithm. Must be 'ed25519' or 'ecdsa'".to_string(),
+                "Invalid signing algorithm".to_string(),
             ));
         }
     };

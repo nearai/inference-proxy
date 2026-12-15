@@ -55,12 +55,23 @@ pub(crate) fn receipt_signer(
     default: &Arc<SigningPair>,
     active: Option<&ActiveEncryption>,
 ) -> ReceiptSigner {
-    match active
-        .and_then(|enc| enc.v4.as_ref())
-        .and_then(|session| session.ephemeral_signer.as_ref())
-    {
+    let Some(active) = active else {
+        return ReceiptSigner::Model(default.clone());
+    };
+    let Some(session) = active.v4.as_ref() else {
+        return ReceiptSigner::Model(default.clone());
+    };
+    match &session.ephemeral_signer {
+        Some(EphemeralSigner::Pq(keys, profile)) => ReceiptSigner::Pq {
+            keys: keys.clone(),
+            profile: *profile,
+            path: session.endpoint_path,
+            stream: session.outer_stream,
+            request_id: session.request_nonce,
+            bundle: hex::encode(&active.ctx.client_pub_key),
+        },
         Some(signer) => ReceiptSigner::Ephemeral(signer.clone()),
-        None => ReceiptSigner::Model(Arc::clone(default)),
+        None => ReceiptSigner::Model(default.clone()),
     }
 }
 
@@ -68,6 +79,7 @@ pub(crate) fn receipt_signer(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncryptionAlgo {
+    Pq(crate::pq_v4::Profile),
     Ed25519,
     Ecdsa,
 }
@@ -77,7 +89,7 @@ pub enum EncryptionAlgo {
 #[derive(Debug, Clone)]
 pub struct EncryptionContext {
     pub algo: EncryptionAlgo,
-    /// Raw client public key bytes.
+    /// Classical client public key or the PQ recipient bundle digest.
     pub client_pub_key: Vec<u8>,
     /// 1 = legacy NaCl box, 2 = HKDF AEAD, 3 = reply-key-bound fields, 4 = whole-body envelope.
     pub version: u8,
@@ -95,6 +107,12 @@ impl EncryptionContext {
     /// Validate the reply key and normalize its protocol encoding.
     fn canonical_reply_key(&self) -> Result<Vec<u8>, AppError> {
         match self.algo {
+            EncryptionAlgo::Pq(_) if self.version == 4 && self.client_pub_key.len() == 64 => {
+                Ok(self.client_pub_key.clone())
+            }
+            EncryptionAlgo::Pq(_) => {
+                Err(AppError::BadRequest("Invalid PQ bundle identifier".into()))
+            }
             EncryptionAlgo::Ecdsa => {
                 use k256::elliptic_curve::sec1::ToSec1Point;
                 let key = ecies::parse_client_pubkey(&self.client_pub_key)
@@ -121,6 +139,7 @@ impl EncryptionContext {
         }
         let mut aad = b"nearai-e2ee-request-v3".to_vec();
         aad.push(match self.algo {
+            EncryptionAlgo::Pq(_) => return Err(AppError::BadRequest("PQ requires v4".into())),
             EncryptionAlgo::Ecdsa => 1,
             EncryptionAlgo::Ed25519 => 2,
         });
@@ -151,6 +170,7 @@ fn e2ee_version_label(version: u8) -> &'static str {
 
 fn e2ee_algo_label(algo: EncryptionAlgo) -> &'static str {
     match algo {
+        EncryptionAlgo::Pq(profile) => profile.name(),
         EncryptionAlgo::Ecdsa => "ecdsa",
         EncryptionAlgo::Ed25519 => "ed25519",
     }
@@ -193,6 +213,36 @@ pub fn extract_encryption_context_with_min_version(
         .map(|s| s.to_string());
     let parsed_version = parse_encryption_version_header(headers)?;
 
+    if headers.get_all("x-signing-algo").iter().count() > 1
+        || headers.get_all("x-encryption-version").iter().count() > 1
+    {
+        return Err(AppError::BadRequest("Ambiguous encryption headers".into()));
+    }
+    if let Some(profile) = algo_hdr.as_deref().and_then(crate::pq_v4::Profile::parse) {
+        if parsed_version != Some(4)
+            || min_version > 4
+            || headers.contains_key("x-client-pub-key")
+            || headers
+                .get("x-key-mode")
+                .is_none_or(|mode| mode != "ephemeral")
+        {
+            return Err(AppError::BadRequest("Invalid PQ v4 headers".into()));
+        }
+        let bundle = headers
+            .get("x-model-pub-key")
+            .filter(|pin| pin.len() == 130)
+            .and_then(|pin| hex::decode(pin.as_bytes()).ok())
+            .filter(|pin| pin[0] == profile.suite())
+            .map(|pin| pin[1..].to_vec())
+            .ok_or_else(|| AppError::BadRequest("Invalid PQ bundle identifier".into()))?;
+        return Ok(Some(EncryptionContext {
+            algo: EncryptionAlgo::Pq(profile),
+            client_pub_key: bundle,
+            version: 4,
+            encrypt_all_fields: true,
+        }));
+    }
+
     match (algo_hdr, key_hdr) {
         (None, None) => {
             // Never fall back to plaintext when the caller explicitly asked for E2EE v4.
@@ -224,6 +274,9 @@ pub fn extract_encryption_context_with_min_version(
 
             // Validate key length
             match algo {
+                EncryptionAlgo::Pq(_) => {
+                    return Err(AppError::BadRequest("Unexpected client key".into()))
+                }
                 EncryptionAlgo::Ed25519 => {
                     if key_bytes.len() != 32 {
                         return Err(AppError::BadRequest(format!(
@@ -732,6 +785,9 @@ pub fn encrypt_string(
     }
     let _ = signing;
     let ciphertext = match ctx.algo {
+        EncryptionAlgo::Pq(_) => {
+            return Err(AppError::BadRequest("PQ requires a v4 envelope".into()))
+        }
         EncryptionAlgo::Ed25519 => {
             let client_ed25519: [u8; 32] =
                 ctx.client_pub_key.as_slice().try_into().map_err(|_| {
@@ -787,6 +843,9 @@ pub fn decrypt_string_for_field(
     // "authentication tag mismatch").
     let aad = ctx.request_aad(field)?;
     let plaintext_bytes = match ctx.algo {
+        EncryptionAlgo::Pq(_) => {
+            return Err(AppError::BadRequest("PQ requires a v4 envelope".into()))
+        }
         EncryptionAlgo::Ed25519 => {
             let x25519_secret = nacl::ed25519_secret_to_x25519(signing.ed25519.secret_bytes());
             let result = if ctx.version >= 2 {

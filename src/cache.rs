@@ -57,6 +57,8 @@ impl<'a> SignatureReader<'a> {
     }
 }
 
+const RECEIPT_CACHE_BYTES: u64 = 20_000 * 1024;
+
 struct CachedSignature {
     owner: Option<SignatureOwner>,
     value: String,
@@ -72,7 +74,18 @@ pub struct ChatCache {
 impl ChatCache {
     pub fn new(model_name: &str, ttl_secs: u64) -> Self {
         let inner = Cache::builder()
-            .max_capacity(20_000)
+            .max_capacity(RECEIPT_CACHE_BYTES)
+            .weigher(|key: &String, entry: &Arc<CachedSignature>| {
+                let owner_bytes = entry.owner.as_ref().map_or(0, |owner| {
+                    owner.org_id.capacity() + owner.workspace_id.capacity()
+                });
+                let bytes = key.capacity()
+                    + entry.value.capacity()
+                    + owner_bytes
+                    + std::mem::size_of::<CachedSignature>();
+                // Keep the previous entry ceiling even for small receipts.
+                u32::try_from(bytes.max(1024)).unwrap_or(u32::MAX)
+            })
             .eviction_policy(moka::policy::EvictionPolicy::lru())
             .time_to_live(Duration::from_secs(ttl_secs))
             .build();
@@ -298,4 +311,15 @@ mod tests {
         assert!(SignatureOwner::new(Some(""), Some("ws")).is_none());
         assert!(SignatureOwner::new(Some("org"), Some("")).is_none());
     }
+}
+
+#[test]
+fn cache_charges_for_large_receipts() {
+    let cache = ChatCache::new("model", 60);
+    cache.set_chat("small", "short", None);
+    cache.set_chat("large", &"a".repeat(10_000), None);
+    cache.inner.run_pending_tasks();
+
+    assert_eq!(cache.inner.entry_count(), 2);
+    assert!(cache.inner.weighted_size() >= 11_024);
 }

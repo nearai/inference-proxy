@@ -903,6 +903,7 @@ mod tests {
         encryption::EncryptionContext {
             algo: encryption::EncryptionAlgo::Ed25519,
             client_pub_key: vec![0; 32],
+            pq_bundle: None,
             version,
             encrypt_all_fields,
         }

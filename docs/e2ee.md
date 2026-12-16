@@ -127,10 +127,18 @@ X-Model-Pub-Key = hex(suite_id_u8 || bundle)
 ```
 
 Use the raw 64-byte bundle in place of the canonical reply public key in
-both v4 AADs. Use HPKE Base with X-Wing (KEM 0x647a, hpke 0.14.1),
+both v4 AADs. Use HPKE Base with X-Wing (KEM `0x647a`, [draft-ietf-hpke-pq-03](https://www.ietf.org/archive/id/draft-ietf-hpke-pq-03.html)),
 HKDF-SHA256 and AES-256-GCM. Use request AAD for both HPKE info and
 the first seal operation. Hex-encode the 1120-byte encapsulation followed
 by the sealed v4 frame as `encrypted_request`.
+
+[Shared byte vectors](../test-fixtures/pq-interop.json) include the X-Wing
+seed and encapsulation randomness, HPKE context, request and response frames,
+exporters and signed transcripts. The final sequence in the streaming vector
+is a separate boundary check, outside the signed stream.
+
+Export 32 bytes using the exact label `nearai-e2ee-cache-v4` for cache isolation.
+Frame sequences start at zero and must be less than 2^32 − 1.
 
 Export a 32-byte response key and a 12-byte base nonce from this context.
 Each exporter context concatenates the respective label

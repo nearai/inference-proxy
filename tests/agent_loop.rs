@@ -1373,6 +1373,7 @@ async fn legacy_e2ee_rejects_web_context_search() {
             let enc_for_request = encryption::EncryptionContext {
                 algo: encryption::EncryptionAlgo::Ed25519,
                 client_pub_key: server_pub_bytes.clone(),
+                pq_bundle: None,
                 version,
                 encrypt_all_fields: false,
             };

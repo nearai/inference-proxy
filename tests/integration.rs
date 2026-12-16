@@ -2781,6 +2781,7 @@ async fn test_tool_call_arguments_are_normalized_after_decryption() {
     let enc = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: true,
     };
@@ -6468,6 +6469,7 @@ async fn test_encrypted_chat_non_streaming_ed25519() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -6475,6 +6477,7 @@ async fn test_encrypted_chat_non_streaming_ed25519() {
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -6522,6 +6525,7 @@ async fn test_encrypted_chat_non_streaming_ed25519() {
     let wrong_ctx = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(&server_pub_hex).unwrap(),
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -6554,6 +6558,7 @@ async fn test_encrypted_chat_image_validation_rejects_decrypted_bad_image() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -6628,12 +6633,14 @@ async fn test_encrypted_chat_streaming_ed25519() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -6840,12 +6847,14 @@ async fn test_encrypted_completions_ed25519() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -6916,6 +6925,7 @@ async fn test_encrypted_signature_covers_plaintext() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -6924,6 +6934,7 @@ async fn test_encrypted_signature_covers_plaintext() {
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7039,6 +7050,7 @@ async fn test_encrypted_streaming_signature_covers_transformed_bytes() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7143,12 +7155,14 @@ async fn test_encrypted_chat_non_streaming_ecdsa() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ecdsa,
         client_pub_key: server_ecdsa_pub,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ecdsa,
         client_pub_key: client_ecdsa_pub,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7218,6 +7232,7 @@ async fn test_encrypted_embeddings_ed25519() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7257,6 +7272,7 @@ async fn test_encrypted_embeddings_ed25519() {
     let dec_ctx = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(&client_pub_hex).unwrap(),
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7295,12 +7311,14 @@ async fn test_encrypted_images_generations_ed25519() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7371,12 +7389,14 @@ async fn test_encrypted_streaming_completions_ed25519() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7458,12 +7478,14 @@ async fn test_encrypted_audio_transcription_signature_hashes_raw_request_and_res
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7632,6 +7654,7 @@ async fn multipart_media_with_all_field_encryption_is_refused_before_dispatch() 
         let seal_ctx = encryption::EncryptionContext {
             algo: encryption::EncryptionAlgo::Ed25519,
             client_pub_key: server_pub.clone(),
+            pq_bundle: None,
             version,
             encrypt_all_fields: true,
         };
@@ -7702,6 +7725,7 @@ async fn multipart_media_with_all_field_encryption_is_refused_before_dispatch() 
     let seal_ctx = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7791,6 +7815,7 @@ async fn legacy_all_fields_undecryptable_tool_field_is_refused_before_dispatch()
         let ctx = encryption::EncryptionContext {
             algo: encryption::EncryptionAlgo::Ed25519,
             client_pub_key: server_pub.clone(),
+            pq_bundle: None,
             version,
             encrypt_all_fields: true,
         };
@@ -7948,6 +7973,7 @@ async fn test_encrypted_chat_salsa20_fallback_e2e() {
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -7992,6 +8018,7 @@ async fn test_encrypted_chat_non_streaming_ed25519_v2() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 2,
         encrypt_all_fields: false,
     };
@@ -8032,6 +8059,7 @@ async fn test_encrypted_chat_non_streaming_ed25519_v2() {
     let dec_for_response = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes.clone(),
+        pq_bundle: None,
         version: 2,
         encrypt_all_fields: false,
     };
@@ -8043,6 +8071,7 @@ async fn test_encrypted_chat_non_streaming_ed25519_v2() {
     let v1_ctx = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: client_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -11016,6 +11045,7 @@ async fn test_e2ee_v3_authenticates_before_upstream_and_forces_response_encrypti
                 EncryptionAlgo::Ed25519
             },
             client_pub_key: hex::decode(vector["reply_public"].as_str().unwrap()).unwrap(),
+            pq_bundle: None,
             version: 2,
             encrypt_all_fields: true,
         };
@@ -11362,6 +11392,7 @@ async fn guard_runs_on_the_decrypted_body_of_an_encrypted_request() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(test_ed25519_pub_key_hex()).unwrap(),
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -11749,6 +11780,7 @@ async fn backend_lora_embeddings_signature_covers_original_request() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(test_ed25519_pub_key_hex()).unwrap(),
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -12034,6 +12066,7 @@ async fn size_tier_is_computed_from_the_decrypted_prompt() {
     let enc_for_request = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(test_ed25519_pub_key_hex()).unwrap(),
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };
@@ -13075,6 +13108,7 @@ async fn decrypted_bodies_reach_the_upstream_with_data_urls_only() {
     let enc = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: server_pub_bytes,
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };

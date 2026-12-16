@@ -68,7 +68,7 @@ pub(crate) fn receipt_signer(
             path: session.endpoint_path,
             stream: session.outer_stream,
             request_id: session.request_nonce,
-            bundle: hex::encode(&active.ctx.client_pub_key),
+            bundle: hex::encode(active.ctx.pq_bundle.expect("validated PQ session")),
         },
         Some(signer) => ReceiptSigner::Ephemeral(signer.clone()),
         None => ReceiptSigner::Model(default.clone()),
@@ -89,8 +89,9 @@ pub enum EncryptionAlgo {
 #[derive(Debug, Clone)]
 pub struct EncryptionContext {
     pub algo: EncryptionAlgo,
-    /// Classical client public key or the PQ recipient bundle digest.
+    /// Classical client public key. Empty for PQ requests.
     pub client_pub_key: Vec<u8>,
+    pub pq_bundle: Option<[u8; 64]>,
     /// 1 = legacy NaCl box, 2 = HKDF AEAD, 3 = reply-key-bound fields, 4 = whole-body envelope.
     pub version: u8,
     /// Selects extended field encryption in v1/v2 via `X-Encrypt-All-Fields`.
@@ -107,9 +108,10 @@ impl EncryptionContext {
     /// Validate the reply key and normalize its protocol encoding.
     fn canonical_reply_key(&self) -> Result<Vec<u8>, AppError> {
         match self.algo {
-            EncryptionAlgo::Pq(_) if self.version == 4 && self.client_pub_key.len() == 64 => {
-                Ok(self.client_pub_key.clone())
-            }
+            EncryptionAlgo::Pq(_) if self.version == 4 => self
+                .pq_bundle
+                .map(|value| value.to_vec())
+                .ok_or_else(|| AppError::BadRequest("Missing PQ bundle identifier".into())),
             EncryptionAlgo::Pq(_) => {
                 Err(AppError::BadRequest("Invalid PQ bundle identifier".into()))
             }
@@ -237,11 +239,12 @@ pub fn extract_encryption_context_with_min_version(
             .filter(|pin| pin.len() == 130)
             .and_then(|pin| hex::decode(pin.as_bytes()).ok())
             .filter(|pin| pin[0] == profile.suite())
-            .map(|pin| pin[1..].to_vec())
+            .and_then(|pin| pin[1..].try_into().ok())
             .ok_or_else(|| AppError::BadRequest("Invalid PQ bundle identifier".into()))?;
         return Ok(Some(EncryptionContext {
             algo: EncryptionAlgo::Pq(profile),
-            client_pub_key: bundle,
+            client_pub_key: Vec::new(),
+            pq_bundle: Some(bundle),
             version: 4,
             encrypt_all_fields: true,
         }));
@@ -324,6 +327,7 @@ pub fn extract_encryption_context_with_min_version(
             let mut context = EncryptionContext {
                 algo,
                 client_pub_key: key_bytes,
+                pq_bundle: None,
                 version,
                 encrypt_all_fields,
             };
@@ -2192,6 +2196,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_ed25519_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2218,6 +2223,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ecdsa,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2237,6 +2243,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2255,6 +2262,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2274,6 +2282,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2302,6 +2311,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2342,6 +2352,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2379,6 +2390,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2411,6 +2423,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2435,6 +2448,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2465,6 +2479,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2493,6 +2508,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2517,6 +2533,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2731,6 +2748,7 @@ mod tests {
                 let ctx = EncryptionContext {
                     algo: EncryptionAlgo::Ed25519,
                     client_pub_key: key.to_vec(),
+                    pq_bundle: None,
                     version,
                     encrypt_all_fields: false,
                 };
@@ -2755,6 +2773,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2787,6 +2806,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2811,6 +2831,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2837,6 +2858,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2861,6 +2883,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2892,6 +2915,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2914,6 +2938,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2938,6 +2963,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -2977,6 +3003,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3022,6 +3049,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3058,6 +3086,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3091,6 +3120,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3126,6 +3156,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3195,6 +3226,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3237,6 +3269,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3275,6 +3308,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3329,6 +3363,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };
@@ -3411,6 +3446,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3445,6 +3481,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3470,6 +3507,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3499,6 +3537,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: client_pub,
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: true,
         };
@@ -3563,6 +3602,7 @@ mod tests {
             let ctx = EncryptionContext {
                 algo: EncryptionAlgo::Ed25519,
                 client_pub_key: client_pub.clone(),
+                pq_bundle: None,
                 version,
                 encrypt_all_fields: true,
             };
@@ -3627,6 +3667,7 @@ mod tests {
             let ctx = EncryptionContext {
                 algo: EncryptionAlgo::Ed25519,
                 client_pub_key: client_pub.clone(),
+                pq_bundle: None,
                 version,
                 encrypt_all_fields: true,
             };
@@ -3670,6 +3711,7 @@ mod tests {
         let base = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: vec![0; 32],
+            pq_bundle: None,
             version: 1,
             encrypt_all_fields: false,
         };

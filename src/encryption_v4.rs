@@ -717,11 +717,14 @@ fn decrypt_request_envelope_at(
         let bundle = keys
             .bundle(profile, &outer_model)
             .map_err(AppError::Internal)?;
-        if profile != *selected || ctx.client_pub_key != bundle {
+        let canonical_key = ctx
+            .pq_bundle
+            .ok_or_else(|| AppError::BadRequest("Missing PQ bundle".into()))?;
+        if profile != *selected || canonical_key != bundle {
             return Err(AppError::StaleModelKey {
                 fingerprint: hex::encode(
                     Sha256::new_with_prefix([profile.suite()])
-                        .chain_update(&ctx.client_pub_key)
+                        .chain_update(canonical_key)
                         .finalize(),
                 ),
             });
@@ -1323,6 +1326,7 @@ pub fn encrypt_request_envelope_for_client(
     let ctx = EncryptionContext {
         algo,
         client_pub_key: client_reply_pub_key.to_vec(),
+        pq_bundle: None,
         version: 4,
         encrypt_all_fields: true,
     };
@@ -1447,6 +1451,7 @@ pub fn decrypt_response_payload_for_client(
     let ctx = EncryptionContext {
         algo,
         client_pub_key: client_reply_pub_key.to_vec(),
+        pq_bundle: None,
         version: 4,
         encrypt_all_fields: true,
     };
@@ -1703,6 +1708,7 @@ mod tests {
             let ctx = EncryptionContext {
                 algo,
                 client_pub_key: reply_pub_header,
+                pq_bundle: None,
                 version: 4,
                 encrypt_all_fields: true,
             };
@@ -1912,6 +1918,7 @@ mod tests {
         let ctx = EncryptionContext {
             algo: EncryptionAlgo::Ed25519,
             client_pub_key: hex::decode(&signing.ed25519.signing_public_key).unwrap(),
+            pq_bundle: None,
             version: 4,
             encrypt_all_fields: true,
         };

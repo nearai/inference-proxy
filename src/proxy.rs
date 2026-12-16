@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
@@ -1128,6 +1129,14 @@ pub struct ProxyOpts {
 }
 
 impl ProxyOpts {
+    fn take_request_digest(&mut self, body: &[u8]) -> String {
+        self.request_hash.take().unwrap_or_else(|| {
+            let mut hash = self.receipt_signer().body_hasher();
+            hash.update(body);
+            hash.finish()
+        })
+    }
+
     fn receipt_signer(&self) -> crate::signing::ReceiptSigner {
         crate::encryption::receipt_signer(&self.signing, self.replay_enc.as_ref())
     }
@@ -1538,10 +1547,7 @@ async fn proxy_json_request_inner(
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
     // Hash the ORIGINAL request body for signing (before we inject stream: true).
-    let request_digest = opts
-        .request_hash
-        .take()
-        .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
+    let request_digest = opts.take_request_digest(&request_body);
 
     // Inject stream: true and stream_options.include_usage only for completion
     // endpoints (chat/text). Non-completion JSON routes (embeddings, rerank,
@@ -2125,7 +2131,11 @@ impl StreamingResponseAssembler {
 
         // Capture top-level fields from the first event.
         if self.id.is_none() {
-            self.id = event.get("id").and_then(|v| v.as_str()).map(String::from);
+            self.id = event
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+                .map(String::from);
         }
         if self.model.is_none() {
             self.model = event
@@ -2663,10 +2673,7 @@ async fn proxy_streaming_request_inner(
     request_body: Vec<u8>,
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
-    let request_digest = opts
-        .request_hash
-        .take()
-        .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
+    let request_digest = opts.take_request_digest(&request_body);
 
     // The response header must be known before the provider's SSE ID arrives.
     // Billing uses this request-scoped ID; signature caching still uses the
@@ -4020,7 +4027,9 @@ impl SseParser {
                     let id = if self.chat_id.is_none() {
                         parsed
                             .get("id")
-                            .and_then(|id| id.as_str().map(String::from))
+                            .and_then(|id| id.as_str())
+                            .filter(|id| !id.trim().is_empty())
+                            .map(String::from)
                     } else {
                         None
                     };
@@ -6260,6 +6269,7 @@ data: [DONE]
             let ctx = EncryptionContext {
                 algo: EncryptionAlgo::Ed25519,
                 client_pub_key: client_pub,
+                pq_bundle: None,
                 version: 4,
                 encrypt_all_fields: true,
             };

@@ -245,6 +245,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_hpke_transcripts() {
+        use crate::encryption::v4::{build_response_aad, FrameKind};
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../test-fixtures/pq-interop.json")).unwrap();
+
+        for case in cases {
+            let bytes = |key: &str| hex::decode(case[key].as_str().unwrap()).unwrap();
+            let sk = <XWing as Kem>::PrivateKey::from_bytes(&bytes("xwing_seed")).unwrap();
+            let enc = <XWing as Kem>::EncappedKey::from_bytes(&bytes("enc")).unwrap();
+            let aad = bytes("request_info");
+            let mut receiver = hpke::setup_receiver::<AesGcm256, HkdfSha256, XWing>(
+                &OpModeR::Base,
+                &sk,
+                &enc,
+                &aad,
+            )
+            .unwrap();
+
+            assert_eq!(
+                XWing::sk_to_pk(&sk).to_bytes().as_slice(),
+                bytes("public_key")
+            );
+            assert_eq!(
+                XWing::decap(&sk, None, &enc).unwrap().0.as_slice(),
+                bytes("secret")
+            );
+            assert_eq!(
+                receiver.open(&bytes("request_ciphertext"), &aad).unwrap(),
+                bytes("request_frame")
+            );
+
+            let pin = bytes("pin");
+            let id = [0x42; 16];
+            let salt = bytes("salt").try_into().unwrap();
+            let key = export::<32>(
+                &receiver,
+                b"nearai-e2ee-response-key-v4\0",
+                pin[0],
+                &id,
+                &salt,
+            )
+            .unwrap();
+            let base = export::<12>(
+                &receiver,
+                b"nearai-e2ee-response-nonce-v4\0",
+                pin[0],
+                &id,
+                &salt,
+            )
+            .unwrap();
+            let mut cache = [0; 32];
+            receiver
+                .export(b"nearai-e2ee-cache-v4", &mut cache)
+                .unwrap();
+
+            assert_eq!(key.as_slice(), bytes("key"));
+            assert_eq!(base.as_slice(), bytes("nonce"));
+            assert_eq!(cache.as_slice(), bytes("cache"));
+
+            for frame in case["frames"].as_array().unwrap() {
+                let seq = frame["seq"].as_u64().unwrap();
+                let kind = match frame["field"].as_str().unwrap() {
+                    "encrypted_event" => FrameKind::StreamEvent,
+                    "encrypted_end" => FrameKind::StreamEnd,
+                    "encrypted_response" => FrameKind::Response,
+                    _ => panic!("unknown frame"),
+                };
+                let aad = build_response_aad(
+                    pin[0],
+                    &pin[1..],
+                    &id,
+                    &salt,
+                    case["path"].as_str().unwrap(),
+                    case["stream"].as_bool().unwrap(),
+                    kind,
+                    seq,
+                    !matches!(kind, FrameKind::StreamEvent),
+                );
+                let msg = hex::decode(frame["frame"].as_str().unwrap()).unwrap();
+                let sealed = seal_response(&key, base, &salt, seq, &msg, &aad).unwrap();
+
+                assert_eq!(hex::encode(aad), frame["aad"]);
+                assert_eq!(hex::encode(&sealed[16..]), frame["ciphertext"]);
+            }
+
+            assert!(seal_response(&key, base, &salt, u64::from(u32::MAX), &[], &[]).is_err());
+        }
+    }
+
+    #[test]
     fn check_pq_bindings() {
         let cases: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../test-fixtures/pq-v4.json")).unwrap();

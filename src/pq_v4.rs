@@ -9,7 +9,8 @@ use hpke::{
     kem::XWing,
     Deserializable, Kem, OpModeR, Serializable,
 };
-use ml_dsa::{Generate, Keypair, MlDsa65, MlDsa87, Signer, SigningKey};
+use ml_dsa::{Generate, Keypair, MlDsa65, MlDsa87, MlDsaParams, SigningKey};
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha512};
 use std::sync::Arc;
 
@@ -165,10 +166,17 @@ impl Keys {
     }
 
     pub fn sign(&self, profile: Profile, bytes: &[u8]) -> anyhow::Result<String> {
-        Ok(match profile {
-            Profile::MlDsa65 => hex::encode(self.signing_65.try_sign(bytes)?.encode()),
-            Profile::MlDsa87 => hex::encode(self.signing_87.try_sign(bytes)?.encode()),
-        })
+        fn sign_hex<P: MlDsaParams>(key: &SigningKey<P>, bytes: &[u8]) -> anyhow::Result<String> {
+            let signature = key
+                .expanded_key()
+                .sign_randomized(bytes, &[], &mut SysRng)?;
+            Ok(hex::encode(signature.encode()))
+        }
+
+        match profile {
+            Profile::MlDsa65 => sign_hex(&self.signing_65, bytes),
+            Profile::MlDsa87 => sign_hex(&self.signing_87, bytes),
+        }
     }
 
     pub(crate) fn open(

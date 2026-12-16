@@ -321,11 +321,19 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
     ])
     .to_string();
     assert_eq!(receipt["text"], expected);
-    let signature = hex::decode(receipt["signature"].as_str().unwrap()).unwrap();
-    match profile {
-        Profile::MlDsa65 => check_signature::<MlDsa65>(key, &signature, &expected),
-        Profile::MlDsa87 => check_signature::<MlDsa87>(key, &signature, &expected),
+
+    let original = receipt["signature"].as_str().unwrap();
+    let resigned = keys.sign(profile, expected.as_bytes()).unwrap();
+    assert_ne!(original, resigned);
+
+    for encoded in [original, &resigned] {
+        let signature = hex::decode(encoded).unwrap();
+        match profile {
+            Profile::MlDsa65 => check_signature::<MlDsa65>(key, &signature, &expected),
+            Profile::MlDsa87 => check_signature::<MlDsa87>(key, &signature, &expected),
+        }
     }
+
     assert!(!app
         .clone()
         .oneshot(send(&pin, profile.name()))

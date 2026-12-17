@@ -46,6 +46,7 @@ pub const MEDIA_KEYS: &[(&str, MediaKind)] = &[
     ("image_pil", MediaKind::Image),
     ("audio_url", MediaKind::Audio),
     ("video_url", MediaKind::Video),
+    ("input_video", MediaKind::Video),
     ("video", MediaKind::Video),
 ];
 

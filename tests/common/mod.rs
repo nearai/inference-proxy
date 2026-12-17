@@ -117,6 +117,7 @@ pub(crate) fn build_test_app(mock_url: &str, options: TestAppOptions) -> axum::R
         priority_lower_first: false,
         priority_size_tiers: None,
         rejected_content_part_types: Vec::new(),
+        disabled_routes: Vec::new(),
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),

@@ -136,6 +136,8 @@ fn request_guard_from_env() -> anyhow::Result<crate::request_guard::RequestGuard
             "VLLM_PROXY_MAX_CONTENT_PART_UUID_CHARS",
             d.max_content_part_uuid_chars,
         )?,
+        strip_content_part_uuids: env_bool_optional("VLLM_PROXY_STRIP_CONTENT_PART_UUIDS")
+            .unwrap_or(d.strip_content_part_uuids),
         max_image_n: env_parse("VLLM_PROXY_MAX_IMAGE_N", d.max_image_n)?,
         max_image_side: env_parse("VLLM_PROXY_MAX_IMAGE_SIDE", d.max_image_side)?,
         max_image_steps: env_parse("VLLM_PROXY_MAX_IMAGE_STEPS", d.max_image_steps)?,

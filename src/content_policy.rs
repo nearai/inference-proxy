@@ -18,7 +18,7 @@ pub fn reject_unsupported_content_parts(
     let too_deep = |_| AppError::BadRequest("The request input is nested too deeply.".into());
     let check_media = |kind| {
         if let Some(ty) = rejected.iter().find(|ty| match kind {
-            MediaKind::Video => matches!(ty.as_str(), "video_url" | "video"),
+            MediaKind::Video => matches!(ty.as_str(), "video_url" | "input_video" | "video"),
             MediaKind::Audio => matches!(ty.as_str(), "audio_url" | "input_audio" | "audio"),
             MediaKind::Image => matches!(ty.as_str(), "image_url" | "input_image" | "image"),
         }) {
@@ -118,6 +118,8 @@ mod tests {
         for (ty, key) in [
             ("video_url", "video"),
             ("video", "video_url"),
+            ("video_url", "input_video"),
+            ("input_video", "video"),
             ("audio_url", "input_audio"),
             ("input_audio", "audio_url"),
             ("image_url", "input_image"),

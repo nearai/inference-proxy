@@ -136,6 +136,8 @@ fn request_guard_from_env() -> anyhow::Result<crate::request_guard::RequestGuard
             "VLLM_PROXY_MAX_CONTENT_PART_UUID_CHARS",
             d.max_content_part_uuid_chars,
         )?,
+        strip_content_part_uuids: env_bool_optional("VLLM_PROXY_STRIP_CONTENT_PART_UUIDS")
+            .unwrap_or(d.strip_content_part_uuids),
         max_image_n: env_parse("VLLM_PROXY_MAX_IMAGE_N", d.max_image_n)?,
         max_image_side: env_parse("VLLM_PROXY_MAX_IMAGE_SIDE", d.max_image_side)?,
         max_image_steps: env_parse("VLLM_PROXY_MAX_IMAGE_STEPS", d.max_image_steps)?,
@@ -534,6 +536,11 @@ pub struct Config {
     /// Content part types and media modalities refused on forwarded JSON routes
     /// (`VLLM_PROXY_REJECTED_CONTENT_PART_TYPES`, e.g. `video_url,input_audio,file`).
     pub rejected_content_part_types: Vec<String>,
+    /// POST route paths omitted from the router (`VLLM_PROXY_DISABLED_ROUTES`,
+    /// e.g. `/v1/audio/transcriptions,/v1/images/edits`). Every entry must match
+    /// a path in `routes::POST_ROUTES`; disabled paths return 404 before body
+    /// buffering or dispatch (including inner OHTTP loopback requests).
+    pub disabled_routes: Vec<String>,
     /// The engine-side LoRA adapter this process's `MODEL_NAME` is served by
     /// (`VLLM_PROXY_BACKEND_LORA`; unset or empty = none). SGLang picks an
     /// adapter from a `lora_path` field, not from the `model` id, so the proxy
@@ -745,6 +752,19 @@ impl Config {
         let rejected_content_part_types = crate::content_policy::parse_rejected_types(
             &env::var("VLLM_PROXY_REJECTED_CONTENT_PART_TYPES").unwrap_or_default(),
         );
+        let ohttp_enabled = env_bool("OHTTP_ENABLED");
+        let disabled_routes =
+            parse_disabled_routes(&env::var("VLLM_PROXY_DISABLED_ROUTES").unwrap_or_default())?;
+        if ohttp_enabled
+            && disabled_routes
+                .iter()
+                .any(|p| p == crate::routes::ROUTE_OHTTP_RELAY)
+        {
+            anyhow::bail!(
+                "VLLM_PROXY_DISABLED_ROUTES cannot include {} while OHTTP_ENABLED is set; disable OHTTP_ENABLED instead",
+                crate::routes::ROUTE_OHTTP_RELAY
+            );
+        }
 
         let git_rev = std::fs::read_to_string("/etc/.GIT_REV")
             .map(|s| s.trim().to_string())
@@ -897,7 +917,7 @@ impl Config {
             health_check_interval_secs: env_int("HEALTH_CHECK_INTERVAL_SECS", 5) as u64,
             health_check_max_failures: env_int("HEALTH_CHECK_MAX_FAILURES", 3) as u32,
             health_check_timeout_secs: env_int("HEALTH_CHECK_TIMEOUT_SECS", 3) as u64,
-            ohttp_enabled: env_bool("OHTTP_ENABLED"),
+            ohttp_enabled,
             ohttp_max_inflight: env_parse("OHTTP_MAX_INFLIGHT", DEFAULT_OHTTP_MAX_INFLIGHT)?,
             ohttp_buffer_budget: env_parse("OHTTP_BUFFER_BUDGET_BYTES", 256 * 1024 * 1024)?,
             ohttp_max_response_size: env_parse("OHTTP_MAX_RESPONSE_BYTES", 32 * 1024 * 1024)?,
@@ -909,6 +929,7 @@ impl Config {
             priority_lower_first: env_bool("VLLM_PROXY_PRIORITY_LOWER_FIRST"),
             priority_size_tiers: priority_size_tiers_from_env()?,
             rejected_content_part_types,
+            disabled_routes,
             backend_lora,
             strict_request_model,
             request_guard: request_guard_from_env()?,
@@ -1126,6 +1147,23 @@ fn parse_token_labels(raw: Option<&str>, tokens: &[String]) -> anyhow::Result<Ve
             Ok(&*Box::leak(label.to_string().into_boxed_str()))
         })
         .collect()
+}
+
+fn parse_disabled_routes(raw: &str) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let path = entry.trim();
+        if path.is_empty() {
+            continue;
+        }
+        if !crate::routes::POST_ROUTES.iter().any(|r| r.path == path) {
+            anyhow::bail!("VLLM_PROXY_DISABLED_ROUTES contains unknown POST route: {path}");
+        }
+        if !out.iter().any(|existing: &String| existing == path) {
+            out.push(path.to_string());
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1406,6 +1444,7 @@ mod tests {
             "VLLM_PROXY_PRIORITY_LOWER_FIRST",
             "VLLM_PROXY_PRIORITY_SIZE_TIERS",
             "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES",
+            "VLLM_PROXY_DISABLED_ROUTES",
             "VLLM_PROXY_ALLOWED_ORG_IDS",
             "VLLM_BACKEND_CONNECT_FAILOVER",
             "VLLM_BACKEND_MAX_INFLIGHT",
@@ -1446,6 +1485,7 @@ mod tests {
             assert!(!config.priority_lower_first);
             assert!(config.priority_size_tiers.is_none());
             assert!(config.rejected_content_part_types.is_empty());
+            assert!(config.disabled_routes.is_empty());
             assert!(config.allowed_org_ids.is_empty());
             assert!(!config.backend_connect_failover);
             assert_eq!(config.backend_urls, vec!["http://localhost:8000"]);
@@ -1467,6 +1507,10 @@ mod tests {
                     "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES",
                     "video_url, input_audio",
                 ),
+                (
+                    "VLLM_PROXY_DISABLED_ROUTES",
+                    "/v1/audio/transcriptions, /v1/images/edits , /v1/audio/transcriptions",
+                ),
                 ("LISTEN_ADDR", "127.0.0.1"),
                 ("VLLM_PROXY_ALLOWED_ORG_IDS", " org-a, org-b ,,"),
             ],
@@ -1484,7 +1528,49 @@ mod tests {
                     config.rejected_content_part_types,
                     vec!["video_url", "input_audio"]
                 );
+                assert_eq!(
+                    config.disabled_routes,
+                    vec!["/v1/audio/transcriptions", "/v1/images/edits"]
+                );
                 assert_eq!(config.listen_addr, "127.0.0.1");
+                optional_env_cleanup();
+            },
+        );
+    }
+
+    #[test]
+    fn test_disabled_routes_rejects_unknown_path() {
+        let err = parse_disabled_routes("/v1/audio/transcriptions,/v1/does-not-exist").unwrap_err();
+        assert!(err.to_string().contains("/v1/does-not-exist"), "{err}");
+    }
+
+    #[test]
+    fn test_disabled_routes_rejects_ohttp_when_enabled() {
+        with_env_vars(
+            &[
+                ("MODEL_NAME", "m"),
+                ("TOKEN", "t"),
+                ("OHTTP_ENABLED", "1"),
+                ("VLLM_PROXY_DISABLED_ROUTES", "/ohttp"),
+            ],
+            || {
+                let err = Config::from_env().unwrap_err();
+                assert!(err.to_string().contains("/ohttp"), "{err}");
+                assert!(err.to_string().contains("OHTTP_ENABLED"), "{err}");
+                optional_env_cleanup();
+            },
+        );
+        with_env_vars(
+            &[
+                ("MODEL_NAME", "m"),
+                ("TOKEN", "t"),
+                ("OHTTP_ENABLED", "0"),
+                ("VLLM_PROXY_DISABLED_ROUTES", "/ohttp"),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert!(!config.ohttp_enabled);
+                assert_eq!(config.disabled_routes, vec!["/ohttp"]);
                 optional_env_cleanup();
             },
         );
@@ -2153,6 +2239,7 @@ mod tests {
             "VLLM_PROXY_PRIORITY_SIZE_TIERS",
             "VLLM_PROXY_ALLOWED_ORG_IDS",
             "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES",
+            "VLLM_PROXY_DISABLED_ROUTES",
             "VLLM_PROXY_STRICT_REQUEST_MODEL",
             "VLLM_PROXY_BACKEND_LORA",
             "VLLM_PROXY_STREAM_IDLE_TIMEOUT_SECS",

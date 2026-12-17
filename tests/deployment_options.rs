@@ -24,6 +24,7 @@ struct ProxyOptions {
     non_tee_deployment: bool,
     map_queue_full_to_429: bool,
     rejected_content_part_types: Vec<String>,
+    disabled_routes: Vec<String>,
     allowed_org_ids: Vec<String>,
     stream_idle_timeout_secs: u64,
     /// Backend base URLs; empty = just the mock server.
@@ -128,6 +129,7 @@ fn build_proxy_with_state(mock_url: &str, options: ProxyOptions) -> (axum::Route
         priority_lower_first: false,
         priority_size_tiers: None,
         rejected_content_part_types: options.rejected_content_part_types,
+        disabled_routes: options.disabled_routes,
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
@@ -192,7 +194,7 @@ fn build_proxy_with_state(mock_url: &str, options: ProxyOptions) -> (axum::Route
         limiter: rate_limit::build_rate_limiter(100, 200),
         trust_proxy_headers: true,
     };
-    let router = routes::build_router()
+    let router = routes::build_router_with_disabled(&state.config.disabled_routes)
         .layer(middleware::from_fn(rate_limit::rate_limit_middleware))
         .layer(axum::Extension(rate_limit_state))
         .layer(middleware::from_fn(request_id_middleware))
@@ -1976,4 +1978,60 @@ async fn non_streamed_usage_carries_reasoning_tokens_in_completion_tokens_detail
         body["usage"]["completion_tokens_details"],
         serde_json::json!({"reasoning_tokens": 42})
     );
+}
+
+#[tokio::test]
+async fn disabled_routes_return_404_without_dispatch() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_json()))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/edits"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let app = build_proxy(
+        &mock.uri(),
+        ProxyOptions {
+            disabled_routes: vec![
+                "/v1/audio/transcriptions".to_string(),
+                "/v1/images/edits".to_string(),
+            ],
+            ..Default::default()
+        },
+    );
+
+    for route in ["/v1/audio/transcriptions", "/v1/images/edits"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(route)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{route}");
+    }
+
+    let ok_body = serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let ok_resp = app.clone().oneshot(chat_request(ok_body)).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
 }

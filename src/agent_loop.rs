@@ -1038,6 +1038,7 @@ struct IterCtx<'a> {
     usage: &'a mut UsageTally,
 }
 
+#[derive(Default)]
 struct IterOutcome {
     chat_id: Option<String>,
     model: Option<String>,
@@ -1072,17 +1073,7 @@ async fn run_iteration(
     // partial bytes with U+FFFD permanently). We hold raw bytes until a full
     // `\n`-terminated line is in hand and only then decode.
     let mut byte_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
-    let mut outcome = IterOutcome {
-        chat_id: None,
-        model: None,
-        created: None,
-        finish_reason: None,
-        tool_calls: Vec::new(),
-        usage: IterUsage::default(),
-        saw_done: false,
-        client_disconnected: false,
-        upstream_error: None,
-    };
+    let mut outcome = IterOutcome::default();
     let mut received_upstream_chunk = false;
 
     // SSE line loop. We hold off forwarding `[DONE]` until the caller decides
@@ -1368,7 +1359,11 @@ fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
     }
 
     if outcome.chat_id.is_none() {
-        outcome.chat_id = event.get("id").and_then(|v| v.as_str()).map(String::from);
+        outcome.chat_id = event
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(String::from);
     }
     if outcome.model.is_none() {
         outcome.model = event
@@ -1897,6 +1892,17 @@ fn format_context_response(resp: &BraveContextResponse, max_sources: Option<u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_nonblank_chunk_id_owns_the_receipt() {
+        let mut outcome = IterOutcome::default();
+
+        for id in ["", "  ", "first", "second"] {
+            ingest_chunk_metadata(&serde_json::json!({ "id": id }), &mut outcome);
+        }
+
+        assert_eq!(outcome.chat_id.as_deref(), Some("first"));
+    }
 
     #[test]
     fn usage_tally_keeps_latest_cumulative_and_sums_calls() {

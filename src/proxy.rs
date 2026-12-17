@@ -3294,8 +3294,12 @@ impl SseTransformer {
             self.error_seen = true;
             return;
         }
-        if let Some(id) = parsed.get("id").and_then(|v| v.as_str()) {
-            self.last_meta.id = Some(id.to_string());
+        if let Some(id) = parsed
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty())
+        {
+            self.last_meta.id.get_or_insert_with(|| id.to_owned());
         }
         if let Some(obj) = parsed.get("object").and_then(|v| v.as_str()) {
             self.last_meta.object = Some(obj.to_string());

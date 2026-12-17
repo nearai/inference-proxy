@@ -1145,11 +1145,23 @@ fn encrypt_json_response(state: &V4ResponseState, value: &mut Value) -> Result<(
 
 /// Encrypt one SSE chunk JSON object into `{ ...typed_outer_meta, "encrypted_event": hex }`.
 fn encrypt_sse_event(state: &V4ResponseState, value: &mut Value) -> Result<(), AppError> {
-    let obj = value.as_object().ok_or_else(|| AppError::UpstreamParsed {
-        status: axum::http::StatusCode::BAD_GATEWAY,
-        message: "Upstream SSE event must be a JSON object".to_string(),
-        error_type: "upstream_error".to_string(),
-    })?;
+    let obj = value
+        .as_object_mut()
+        .ok_or_else(|| AppError::UpstreamParsed {
+            status: axum::http::StatusCode::BAD_GATEWAY,
+            message: "Upstream SSE event must be a JSON object".to_string(),
+            error_type: "upstream_error".to_string(),
+        })?;
+
+    // Some streams only assign an ID after the first event. Omit placeholders
+    // from both the authenticated payload and the outer routing metadata.
+    if obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        obj.remove("id");
+    }
 
     let mut outer = build_outer_metadata(obj, state.endpoint);
     let seq = state.next_chunk_seq.load(Ordering::Relaxed);
@@ -1170,7 +1182,7 @@ fn build_terminal_outer_object(
     ciphertext: String,
 ) -> Value {
     let mut obj = Map::new();
-    if let Some(ref id) = meta.id {
+    if let Some(id) = meta.id.as_ref().filter(|id| !id.trim().is_empty()) {
         obj.insert("id".to_string(), Value::String(id.clone()));
     }
     obj.insert(

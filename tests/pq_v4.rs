@@ -45,7 +45,7 @@ async fn model(Json(input): Json<Value>) -> axum::response::Response {
         });
         return (
             [("content-type", "text/event-stream")],
-            format!("data: {{\"id\":\"\",\"choices\":[]}}\n\ndata: {event}\n\ndata: [DONE]\n\n"),
+            format!("data: {{\"id\":\"\",\"choices\":[]}}\n\ndata: {event}\n\ndata: {{\"id\":\"  \",\"choices\":[]}}\n\ndata: [DONE]\n\n"),
         )
             .into_response();
     }
@@ -231,11 +231,11 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
     } else {
         vec![serde_json::from_slice(&bytes).unwrap()]
     };
-    assert_eq!(events.len(), if stream { 3 } else { 1 });
+    assert_eq!(events.len(), if stream { 4 } else { 1 });
     for (seq, event) in events.iter().enumerate() {
         let (name, kind, terminal) = match (stream, seq) {
             (false, _) => ("encrypted_response", FrameKind::Response, true),
-            (true, 0 | 1) => ("encrypted_event", FrameKind::StreamEvent, false),
+            (true, 0..=2) => ("encrypted_event", FrameKind::StreamEvent, false),
             (true, _) => ("encrypted_end", FrameKind::StreamEnd, true),
         };
         let raw = hex::decode(event[name].as_str().unwrap()).unwrap();
@@ -276,6 +276,15 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
         let inner = &frame[4..4 + len];
         assert!(frame[4 + len..].iter().all(|byte| *byte == 0));
+        if stream && matches!(seq, 0 | 2) {
+            let decrypted: Value = serde_json::from_slice(inner).unwrap();
+
+            assert!(decrypted.get("id").is_none());
+            assert!(event.get("id").is_none());
+        } else {
+            assert_eq!(event["id"], "chatcmpl-pq");
+        }
+
         if seq == usize::from(stream) {
             assert!(std::str::from_utf8(inner).unwrap().contains("pong"));
         }

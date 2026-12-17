@@ -752,8 +752,19 @@ impl Config {
         let rejected_content_part_types = crate::content_policy::parse_rejected_types(
             &env::var("VLLM_PROXY_REJECTED_CONTENT_PART_TYPES").unwrap_or_default(),
         );
+        let ohttp_enabled = env_bool("OHTTP_ENABLED");
         let disabled_routes =
             parse_disabled_routes(&env::var("VLLM_PROXY_DISABLED_ROUTES").unwrap_or_default())?;
+        if ohttp_enabled
+            && disabled_routes
+                .iter()
+                .any(|p| p == crate::routes::ROUTE_OHTTP_RELAY)
+        {
+            anyhow::bail!(
+                "VLLM_PROXY_DISABLED_ROUTES cannot include {} while OHTTP_ENABLED is set; disable OHTTP_ENABLED instead",
+                crate::routes::ROUTE_OHTTP_RELAY
+            );
+        }
 
         let git_rev = std::fs::read_to_string("/etc/.GIT_REV")
             .map(|s| s.trim().to_string())
@@ -906,7 +917,7 @@ impl Config {
             health_check_interval_secs: env_int("HEALTH_CHECK_INTERVAL_SECS", 5) as u64,
             health_check_max_failures: env_int("HEALTH_CHECK_MAX_FAILURES", 3) as u32,
             health_check_timeout_secs: env_int("HEALTH_CHECK_TIMEOUT_SECS", 3) as u64,
-            ohttp_enabled: env_bool("OHTTP_ENABLED"),
+            ohttp_enabled,
             ohttp_max_inflight: env_parse("OHTTP_MAX_INFLIGHT", DEFAULT_OHTTP_MAX_INFLIGHT)?,
             ohttp_buffer_budget: env_parse("OHTTP_BUFFER_BUDGET_BYTES", 256 * 1024 * 1024)?,
             ohttp_max_response_size: env_parse("OHTTP_MAX_RESPONSE_BYTES", 32 * 1024 * 1024)?,
@@ -1531,6 +1542,38 @@ mod tests {
     fn test_disabled_routes_rejects_unknown_path() {
         let err = parse_disabled_routes("/v1/audio/transcriptions,/v1/does-not-exist").unwrap_err();
         assert!(err.to_string().contains("/v1/does-not-exist"), "{err}");
+    }
+
+    #[test]
+    fn test_disabled_routes_rejects_ohttp_when_enabled() {
+        with_env_vars(
+            &[
+                ("MODEL_NAME", "m"),
+                ("TOKEN", "t"),
+                ("OHTTP_ENABLED", "1"),
+                ("VLLM_PROXY_DISABLED_ROUTES", "/ohttp"),
+            ],
+            || {
+                let err = Config::from_env().unwrap_err();
+                assert!(err.to_string().contains("/ohttp"), "{err}");
+                assert!(err.to_string().contains("OHTTP_ENABLED"), "{err}");
+                optional_env_cleanup();
+            },
+        );
+        with_env_vars(
+            &[
+                ("MODEL_NAME", "m"),
+                ("TOKEN", "t"),
+                ("OHTTP_ENABLED", "0"),
+                ("VLLM_PROXY_DISABLED_ROUTES", "/ohttp"),
+            ],
+            || {
+                let config = Config::from_env().unwrap();
+                assert!(!config.ohttp_enabled);
+                assert_eq!(config.disabled_routes, vec!["/ohttp"]);
+                optional_env_cleanup();
+            },
+        );
     }
 
     #[test]

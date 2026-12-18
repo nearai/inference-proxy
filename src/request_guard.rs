@@ -23,10 +23,12 @@ use crate::error::AppError;
 /// Engine-internal top-level keys removed from client bodies by default
 /// (`VLLM_PROXY_STRIPPED_REQUEST_FIELDS` replaces the list; empty = none).
 pub const DEFAULT_STRIPPED_FIELDS: &[&str] = &[
-    // vLLM: KV and encoder-cache transfer metadata and the `extra_args` map.
+    // vLLM: KV and encoder-cache transfer metadata, caller multimodal cache keys,
+    // and the `extra_args` map.
     "kv_transfer_params",
     "ec_transfer_params",
     "vllm_xargs",
+    "multi_modal_uuids",
     // SGLang: native-only session, cache-key and debug fields.
     "session_params",
     "mm_hashes",
@@ -97,6 +99,9 @@ pub struct RequestGuardConfig {
     /// Characters in a content part's `uuid`
     /// (`VLLM_PROXY_MAX_CONTENT_PART_UUID_CHARS`, default 256).
     pub max_content_part_uuid_chars: usize,
+    /// Remove caller-supplied `uuid` keys from content parts and nested media
+    /// objects (`VLLM_PROXY_STRIP_CONTENT_PART_UUIDS`, default on).
+    pub strip_content_part_uuids: bool,
     /// Images per request on the image routes (`VLLM_PROXY_MAX_IMAGE_N`, default 10).
     pub max_image_n: u64,
     /// Longest side in pixels of an image `size` (`VLLM_PROXY_MAX_IMAGE_SIDE`, default 2048).
@@ -130,6 +135,7 @@ impl Default for RequestGuardConfig {
             vocab_size: 0,
             max_model_chars: 256,
             max_content_part_uuid_chars: 256,
+            strip_content_part_uuids: true,
             max_image_n: 10,
             max_image_side: 2048,
             max_image_steps: 100,
@@ -713,11 +719,22 @@ impl RequestGuardConfig {
                 "The request input is nested too deeply.".to_string(),
             )
         };
+        let mut uuid_removals: Vec<String> = Vec::new();
         for part in crate::media_refs::parts(body).map_err(too_deep)? {
             self.check_uuid(part.obj)?;
-            for (key, _) in crate::media_refs::MEDIA_KEYS {
-                if let Some(Value::Object(media)) = part.obj.get(*key) {
+            if self.strip_content_part_uuids && part.obj.contains_key("uuid") {
+                uuid_removals.push(part.pointer.clone());
+            }
+            for key in crate::media_refs::MEDIA_KEYS
+                .iter()
+                .map(|(k, _)| *k)
+                .chain(std::iter::once("input_audio"))
+            {
+                if let Some(Value::Object(media)) = part.obj.get(key) {
                     self.check_uuid(media)?;
+                    if self.strip_content_part_uuids && media.contains_key("uuid") {
+                        uuid_removals.push(format!("{}/{key}", part.pointer));
+                    }
                 }
             }
         }
@@ -734,10 +751,18 @@ impl RequestGuardConfig {
                 rewrites.push((pointer, plain));
             }
         }
-        let changed = !rewrites.is_empty();
+        let mut changed = !rewrites.is_empty();
         for (pointer, plain) in rewrites {
             if let Some(slot) = body.pointer_mut(&pointer) {
                 *slot = Value::String(plain);
+            }
+        }
+        for pointer in uuid_removals {
+            if let Some(obj) = body.pointer_mut(&pointer).and_then(Value::as_object_mut) {
+                if obj.shift_remove("uuid").is_some() {
+                    count("content_part_uuid", "stripped");
+                    changed = true;
+                }
             }
         }
         Ok(changed)
@@ -866,7 +891,7 @@ mod tests {
             "model": "m",
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "hi"},
-                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}, "uuid": "abc"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
                 {"type": "image_url", "image_url": "data:image/png;base64,AAAA"}
             ]}],
             "n": 2, "logprobs": true, "top_logprobs": 20,
@@ -1182,6 +1207,55 @@ mod tests {
     }
 
     #[test]
+    fn content_part_and_top_level_uuids_are_stripped() {
+        let mut chat = json!({
+            "model": "m",
+            "multi_modal_uuids": {"image": ["deadbeef"]},
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "uuid": "inner"}, "uuid": "outer"},
+                {"type": "image_url", "uuid": "orphan"},
+                {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav", "uuid": 42}, "uuid": null}
+            ]}]
+        });
+        assert!(guard().apply_completion_body(&mut chat).unwrap());
+        assert_eq!(
+            chat,
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                    {"type": "image_url"},
+                    {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}}
+                ]}]
+            })
+        );
+
+        let mut score = json!({
+            "multi_modal_uuids": {"image": ["x"]},
+            "documents": [{"content": [{"type": "image_url", "image_url": {"url": "data:,"}, "uuid": "doc"}]}]
+        });
+        assert!(guard().apply_passthrough_body(&mut score).unwrap());
+        assert_eq!(
+            score,
+            json!({"documents": [{"content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]})
+        );
+        assert!(!guard().keep_form_field("multi_modal_uuids", b"{}").unwrap());
+
+        let keep = RequestGuardConfig {
+            strip_content_part_uuids: false,
+            ..guard()
+        };
+        let mut kept = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}, "uuid": "abc"}
+        ]}]});
+        let before = kept.clone();
+        assert!(!keep.apply_completion_body(&mut kept).unwrap());
+        assert_eq!(kept, before);
+    }
+
+    #[test]
     fn local_media_urls_are_rejected() {
         for url in [
             "file:///etc/passwd",
@@ -1246,6 +1320,7 @@ mod tests {
             "model": "m", "messages": [],
             "kv_transfer_params": {"do_remote_prefill": true, "remote_prefill_cached_tokens": 1},
             "ec_transfer_params": {}, "vllm_xargs": {"kv_transfer_params": "x"},
+            "multi_modal_uuids": {"image": ["h"]},
             "session_params": {"id": 1}, "mm_hashes": ["h"], "return_hidden_states": true,
             "custom_logit_processor": "x"
         });

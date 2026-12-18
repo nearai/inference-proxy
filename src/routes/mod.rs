@@ -170,8 +170,20 @@ pub const POST_ROUTES: &[PostRoute] = &[
     },
 ];
 
-fn with_post_routes(mut router: Router<AppState>) -> Router<AppState> {
+fn route_disabled(disabled: &[String], path: &str) -> bool {
+    for entry in disabled {
+        if entry == path {
+            return true;
+        }
+    }
+    false
+}
+
+fn with_post_routes(mut router: Router<AppState>, disabled: &[String]) -> Router<AppState> {
     for route in POST_ROUTES {
+        if route_disabled(disabled, route.path) {
+            continue;
+        }
         let handler = (route.handler)();
         let handler = if crate::ephemeral_keys::supported_path(route.path) {
             handler
@@ -208,7 +220,7 @@ pub fn build_app(state: AppState) -> Router {
         ),
         trust_proxy_headers: state.config.rate_limit_trust_proxy_headers,
     };
-    let mut router = build_router();
+    let mut router = build_router_with_disabled(&state.config.disabled_routes);
     if state.ohttp_gateway.is_some() {
         router = router.layer(axum::Extension(ohttp::BufferBudget::new(
             state.config.ohttp_buffer_budget,
@@ -230,6 +242,10 @@ pub fn build_app(state: AppState) -> Router {
 }
 
 pub fn build_router() -> Router<AppState> {
+    build_router_with_disabled(&[])
+}
+
+pub fn build_router_with_disabled(disabled: &[String]) -> Router<AppState> {
     let router = Router::new()
         // Unauthenticated health endpoints
         .route(ROUTE_ROOT, get(health::root))
@@ -253,7 +269,7 @@ pub fn build_router() -> Router<AppState> {
         .route(ROUTE_OHTTP_CONFIG, get(ohttp::ohttp_config));
     // Authenticated endpoints, the internal route and the OHTTP relay.
     // Direct access gets the deprecation headers (`direct_deprecation`).
-    with_post_routes(router)
+    with_post_routes(router, disabled)
         .fallback(unknown_route)
         .layer(axum::middleware::from_fn(
             crate::direct_deprecation::notice_middleware,

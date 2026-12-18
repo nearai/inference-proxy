@@ -19,6 +19,7 @@ struct TestAppOptions {
     image_validation: bool,
     media_inline: bool,
     rejected_content_part_types: Vec<String>,
+    disabled_routes: Vec<String>,
     vllm_data_parallel_size: Option<usize>,
     /// Backend URLs for the pool; empty means "just the mock URL".
     backend_urls: Vec<String>,
@@ -54,6 +55,7 @@ impl Default for TestAppOptions {
             image_validation: false,
             media_inline: false,
             rejected_content_part_types: Vec::new(),
+            disabled_routes: Vec::new(),
             vllm_data_parallel_size: None,
             backend_urls: Vec::new(),
             backend_conversation_affinity: false,
@@ -267,6 +269,7 @@ fn build_test_app_inner_with_pool(
             .as_deref()
             .map(|raw| priority::SizeTiers::parse(raw).unwrap()),
         rejected_content_part_types: options.rejected_content_part_types,
+        disabled_routes: options.disabled_routes,
         backend_lora: options.backend_lora.clone(),
         strict_request_model: options.strict_request_model,
         request_guard: Default::default(),
@@ -349,7 +352,7 @@ fn build_test_app_inner_with_pool(
         trust_proxy_headers: true,
     };
 
-    let router = routes::build_router()
+    let router = routes::build_router_with_disabled(&state.config.disabled_routes)
         .layer(middleware::from_fn(rate_limit::rate_limit_middleware))
         .layer(axum::Extension(rate_limit_state))
         .layer(middleware::from_fn(request_id_middleware))
@@ -4862,6 +4865,7 @@ fn build_test_app_with_cloud_api_retries(
         priority_lower_first: false,
         priority_size_tiers: None,
         rejected_content_part_types: Vec::new(),
+        disabled_routes: Vec::new(),
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
@@ -8174,6 +8178,7 @@ fn build_test_app_with_ohttp(mock_url: &str) -> axum::Router {
         priority_lower_first: false,
         priority_size_tiers: None,
         rejected_content_part_types: Vec::new(),
+        disabled_routes: Vec::new(),
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),
@@ -8705,6 +8710,7 @@ async fn start_ohttp_server_with_options(
         priority_lower_first: false,
         priority_size_tiers: None,
         rejected_content_part_types: Vec::new(),
+        disabled_routes: Vec::new(),
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),

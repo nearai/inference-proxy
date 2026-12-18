@@ -117,6 +117,7 @@ fn build_agent_loop_app_with_cloud_and_idle(
         priority_lower_first: false,
         priority_size_tiers: None,
         rejected_content_part_types: Vec::new(),
+        disabled_routes: Vec::new(),
         backend_lora: None,
         strict_request_model: false,
         request_guard: Default::default(),

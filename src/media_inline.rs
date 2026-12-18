@@ -9,10 +9,10 @@
 //! scoring inputs alike.
 //!
 //! Fail closed: a remote item that cannot be fetched, is too large, or is not a
-//! supported image/audio format is a 400, and so is a remote video, a media
-//! value that is not a URL, or any other scheme. Nothing remote ever reaches
-//! the engine while this is on. `data:` items and `input_audio` (already
-//! base64) are only checked against the size caps.
+//! supported image/audio format is a 400, and so is any video (remote or
+//! `data:`), a media value that is not a URL, or any other scheme. Nothing
+//! remote ever reaches the engine while this is on. `data:` image/audio items
+//! and `input_audio` (already base64) are only checked against the size caps.
 //!
 //! The proxy moves bytes and reads headers; it never decodes media. Decoding
 //! stays in the engine, which has no network and no secrets.
@@ -196,7 +196,7 @@ pub async fn inline_remote_media(
                 let cap = match media.kind {
                     MediaKind::Image => cfg.max_image_bytes,
                     MediaKind::Audio => cfg.max_audio_bytes,
-                    MediaKind::Video => cfg.max_total_bytes,
+                    MediaKind::Video => return Err(reject("unsupported_kind", Some(media.kind))),
                 };
                 if n > cap {
                     return Err(reject("too_large", Some(media.kind)));
@@ -974,10 +974,10 @@ mod tests {
             let mut b = body.clone();
             assert!(inline_remote_media(&mut b, &cfg()).await.is_err(), "{body}");
         }
-        // `data:` video passes under the request cap.
-        let mut ok =
+        // `data:` video is rejected alongside remote video.
+        let mut video =
             chat(json!([{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]));
-        assert!(!inline_remote_media(&mut ok, &cfg()).await.unwrap());
+        assert!(inline_remote_media(&mut video, &cfg()).await.is_err());
     }
 
     fn jpeg(w: u16, h: u16, fill: usize) -> Vec<u8> {

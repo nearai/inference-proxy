@@ -172,6 +172,7 @@ impl Ed25519Context {
 /// Process-scoped keys, selected independently for each explicit ephemeral request.
 #[derive(Clone)]
 pub struct EphemeralSigners {
+    pub pq: Arc<crate::pq_v4::Keys>,
     pub ed25519: Arc<Ed25519Context>,
     pub ecdsa: Arc<EcdsaContext>,
 }
@@ -179,6 +180,7 @@ pub struct EphemeralSigners {
 impl EphemeralSigners {
     pub fn generate() -> Self {
         Self {
+            pq: Arc::new(crate::pq_v4::Keys::generate()),
             ed25519: Arc::new(Ed25519Context::generate()),
             ecdsa: Arc::new(EcdsaContext::generate()),
         }
@@ -186,6 +188,7 @@ impl EphemeralSigners {
 
     pub fn signer(&self, algo: EncryptionAlgo) -> EphemeralSigner {
         match algo {
+            EncryptionAlgo::Pq(profile) => EphemeralSigner::Pq(self.pq.clone(), profile),
             EncryptionAlgo::Ed25519 => EphemeralSigner::Ed25519(Arc::clone(&self.ed25519)),
             EncryptionAlgo::Ecdsa => EphemeralSigner::Ecdsa(Arc::clone(&self.ecdsa)),
         }
@@ -194,6 +197,7 @@ impl EphemeralSigners {
 
 #[derive(Clone)]
 pub enum EphemeralSigner {
+    Pq(Arc<crate::pq_v4::Keys>, crate::pq_v4::Profile),
     Ed25519(Arc<Ed25519Context>),
     Ecdsa(Arc<EcdsaContext>),
 }
@@ -201,6 +205,9 @@ pub enum EphemeralSigner {
 impl EphemeralSigner {
     pub fn generate(algo: EncryptionAlgo) -> Self {
         match algo {
+            EncryptionAlgo::Pq(profile) => {
+                Self::Pq(Arc::new(crate::pq_v4::Keys::generate()), profile)
+            }
             EncryptionAlgo::Ed25519 => Self::Ed25519(Arc::new(Ed25519Context::generate())),
             EncryptionAlgo::Ecdsa => Self::Ecdsa(Arc::new(EcdsaContext::generate())),
         }
@@ -208,6 +215,7 @@ impl EphemeralSigner {
 
     pub fn algorithm(&self) -> EncryptionAlgo {
         match self {
+            Self::Pq(_, profile) => EncryptionAlgo::Pq(*profile),
             Self::Ed25519(_) => EncryptionAlgo::Ed25519,
             Self::Ecdsa(_) => EncryptionAlgo::Ecdsa,
         }
@@ -215,6 +223,7 @@ impl EphemeralSigner {
 
     pub fn identity(&self) -> (&str, &[u8], &str) {
         match self {
+            Self::Pq(keys, profile) => keys.identity(*profile),
             Self::Ed25519(key) => (
                 &key.signing_address,
                 &key.signing_address_bytes,
@@ -229,16 +238,116 @@ impl EphemeralSigner {
     }
 }
 
+pub(crate) enum BodyHasher {
+    Classical(sha2::Sha256),
+    Pq(sha2::Sha512),
+}
+
+impl BodyHasher {
+    pub fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Classical(hash) => hash.update(bytes),
+            Self::Pq(hash) => hash.update(bytes),
+        }
+    }
+
+    pub fn finish(self) -> String {
+        match self {
+            Self::Classical(hash) => hex::encode(hash.finalize()),
+            Self::Pq(hash) => hex::encode(hash.finalize()),
+        }
+    }
+}
+
 pub(crate) enum ReceiptSigner {
+    Pq {
+        keys: Arc<crate::pq_v4::Keys>,
+        profile: crate::pq_v4::Profile,
+        path: &'static str,
+        stream: bool,
+        request_id: [u8; 16],
+        bundle: String,
+    },
     Model(Arc<SigningPair>),
     Ephemeral(EphemeralSigner),
 }
 
 impl ReceiptSigner {
-    pub(crate) fn sign_chat(&self, text: &str) -> Result<crate::types::SignedChat> {
+    pub(crate) fn body_hasher(&self) -> BodyHasher {
         match self {
+            Self::Pq { .. } => BodyHasher::Pq(sha2::Sha512::new()),
+            _ => BodyHasher::Classical(sha2::Sha256::new()),
+        }
+    }
+
+    pub(crate) fn sign_body(
+        &self,
+        model: &str,
+        request: &str,
+        body: &[u8],
+    ) -> Result<crate::types::SignedChat> {
+        let mut hash = self.body_hasher();
+        hash.update(body);
+        self.sign_digests(model, request, &hash.finish())
+    }
+
+    pub(crate) fn sign_digests(
+        &self,
+        model: &str,
+        request: &str,
+        response: &str,
+    ) -> Result<crate::types::SignedChat> {
+        if let Self::Pq {
+            keys,
+            profile,
+            path,
+            stream,
+            request_id,
+            bundle,
+        } = self
+        {
+            anyhow::ensure!(
+                request.len() == 128 && response.len() == 128,
+                "Invalid PQ receipt digest"
+            );
+            let address = keys.identity(*profile).0;
+            // A fixed-position JSON array avoids map-order ambiguity. Sign the exact UTF-8 text.
+            let text = serde_json::to_string(&(
+                "nearai-e2ee-receipt-v1",
+                profile.name(),
+                address,
+                bundle,
+                hex::encode(request_id),
+                path,
+                model,
+                stream,
+                "success",
+                request,
+                response,
+            ))?;
+            let signature = keys.sign(*profile, text.as_bytes())?;
+            return Ok(crate::types::SignedChat {
+                text,
+                pq: Some(crate::types::PqSignature {
+                    signing_algo: profile.name().into(),
+                    signing_address: address.into(),
+                    signature,
+                }),
+                signature_ecdsa: None,
+                signing_address_ecdsa: None,
+                signature_ed25519: None,
+                signing_address_ed25519: None,
+            });
+        }
+
+        let text = format!("{model}:{request}:{response}");
+        let text = text.as_str();
+        match self {
+            Self::Pq { .. } => unreachable!(),
             Self::Model(signing) => signing.sign_chat(text),
+            Self::Ephemeral(EphemeralSigner::Pq(..)) => anyhow::bail!("Missing PQ receipt context"),
             Self::Ephemeral(EphemeralSigner::Ed25519(signing)) => Ok(crate::types::SignedChat {
+                pq: None,
                 text: text.to_owned(),
                 signature_ecdsa: None,
                 signing_address_ecdsa: None,
@@ -246,6 +355,7 @@ impl ReceiptSigner {
                 signing_address_ed25519: Some(signing.signing_address.clone()),
             }),
             Self::Ephemeral(EphemeralSigner::Ecdsa(signing)) => Ok(crate::types::SignedChat {
+                pq: None,
                 text: text.to_owned(),
                 signature_ecdsa: Some(signing.sign_receipt(text)?),
                 signing_address_ecdsa: Some(signing.signing_address.clone()),
@@ -315,6 +425,7 @@ impl SigningPair {
         let sig_ed25519 = self.ed25519.sign_receipt(text)?;
 
         Ok(crate::types::SignedChat {
+            pq: None,
             text: text.to_string(),
             signature_ecdsa: Some(sig_ecdsa),
             signing_address_ecdsa: Some(self.ecdsa.signing_address.clone()),

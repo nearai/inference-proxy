@@ -4,6 +4,8 @@ use serde_json::value::RawValue;
 /// Cached signature data for a chat completion, stored in the cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedChat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqSignature>,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_ecdsa: Option<String>,
@@ -13,6 +15,13 @@ pub struct SignedChat {
     pub signature_ed25519: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_address_ed25519: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PqSignature {
+    pub signing_algo: String,
+    pub signing_address: String,
+    pub signature: String,
 }
 
 /// Explicit model key mode. The absence of a mode selects the existing KMS contract.
@@ -29,6 +38,8 @@ pub struct AttestationReport {
     pub signing_address: String,
     pub signing_algo: String,
     pub signing_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_public_key: Option<String>,
     /// Ephemeral reports use a dedicated quote commitment to the mode, algorithm, key and model.
     /// Default-mode reports omit this field; they never emit `kms`.
     #[serde(skip_serializing_if = "Option::is_none")]

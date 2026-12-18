@@ -49,6 +49,7 @@ impl TestClientKeys {
 
     fn canonical_pub(&self, algo: EncryptionAlgo) -> Vec<u8> {
         match algo {
+            EncryptionAlgo::Pq(_) => panic!("expected a classical client"),
             EncryptionAlgo::Ed25519 => {
                 hex::decode(&self.signing.ed25519.signing_public_key).unwrap()
             }
@@ -66,6 +67,7 @@ impl TestClientKeys {
 
 fn server_canonical_pub(server: &SigningPair, algo: EncryptionAlgo) -> Vec<u8> {
     match algo {
+        EncryptionAlgo::Pq(_) => panic!("expected a classical client"),
         EncryptionAlgo::Ed25519 => hex::decode(&server.ed25519.signing_public_key).unwrap(),
         EncryptionAlgo::Ecdsa => {
             let mut key = Vec::with_capacity(65);
@@ -134,6 +136,7 @@ async fn assert_ecdsa_receipt(app: &Router, id: &str, key: &EcdsaContext, wanted
 
 fn canonical_ephemeral_key(signer: &EphemeralSigner) -> Vec<u8> {
     match signer {
+        EphemeralSigner::Pq(..) => panic!("expected a classical signer"),
         EphemeralSigner::Ed25519(key) => key.signing_address_bytes.clone(),
         EphemeralSigner::Ecdsa(key) => {
             let mut encoded = vec![4];
@@ -145,6 +148,7 @@ fn canonical_ephemeral_key(signer: &EphemeralSigner) -> Vec<u8> {
 
 fn algo_header(algo: EncryptionAlgo) -> &'static str {
     match algo {
+        EncryptionAlgo::Pq(_) => panic!("expected a classical client"),
         EncryptionAlgo::Ed25519 => "ed25519",
         EncryptionAlgo::Ecdsa => "ecdsa",
     }
@@ -363,6 +367,7 @@ async fn chat_non_streaming_v4_round_trip_and_receipts_for_kms_and_ephemeral_key
         let wanted_receipt = format!("test-model:{req_hash}:{resp_hash}");
         let id = "chatcmpl-v4-json-1";
         match &signer {
+            Some(EphemeralSigner::Pq(..)) => panic!("expected a classical signer"),
             Some(EphemeralSigner::Ed25519(key)) => {
                 assert_ed25519_receipt(&app, id, &key.signing_address_bytes, &wanted_receipt).await;
                 assert_eq!(
@@ -2676,6 +2681,7 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         signing_address: address.into(),
         signing_algo: algo.into(),
         signing_public_key: public_key.into(),
+        encryption_public_key: None,
         key_mode,
         request_nonce: "00".repeat(32),
         intel_quote: "test quote".into(),
@@ -2748,6 +2754,7 @@ async fn attestation_endpoint_keeps_ephemeral_and_default_key_discovery_separate
         mock_url,
         common::TestAppOptions {
             ephemeral_signers: Some(EphemeralSigners {
+                pq: EphemeralSigners::generate().pq,
                 ed25519: Arc::clone(&ephemeral),
                 ecdsa: Arc::clone(&ecdsa),
             }),

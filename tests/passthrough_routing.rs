@@ -251,6 +251,7 @@ async fn encrypted_image_edit_signature_hashes_raw_request_and_response() {
     let encryption_context = encryption::EncryptionContext {
         algo: encryption::EncryptionAlgo::Ed25519,
         client_pub_key: hex::decode(&public_key).unwrap(),
+        pq_bundle: None,
         version: 1,
         encrypt_all_fields: false,
     };

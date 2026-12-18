@@ -58,7 +58,7 @@ pub async fn chat_completions(
     let tracing_ids = tracing_ids.with_authenticated_context(&headers, &auth);
 
     // Always hash the exact wire bytes received by this proxy.
-    let request_hash = resolve_request_hash_for_signing(&request_body);
+    let request_hash = resolve_request_hash_for_signing(&request_body, enc_ctx.as_ref());
 
     // Reject legacy field-level E2EE (v1-v3) with web_context_search before
     // decryption; v1-v3 does not authenticate the tools array.
@@ -366,12 +366,21 @@ async fn chat_completions_post_decrypt(
     }
 }
 
-/// Resolve SHA-256 hex digest to use as request_sha256 in signed text.
+/// Hash the original encrypted body with the selected receipt digest.
 ///
 /// Always hashes the exact wire body bytes received by this proxy. Caller-supplied
 /// `X-Request-Hash` headers are never honored so signed receipts cryptographically
 /// bind the actual payload processed inside the enclave.
-pub fn resolve_request_hash_for_signing(body_bytes: &[u8]) -> String {
+pub fn resolve_request_hash_for_signing(
+    body_bytes: &[u8],
+    encryption: Option<&encryption::EncryptionContext>,
+) -> String {
+    if matches!(
+        encryption.map(|ctx| ctx.algo),
+        Some(encryption::EncryptionAlgo::Pq(_))
+    ) {
+        return hex::encode(sha2::Sha512::digest(body_bytes));
+    }
     hex::encode(sha2::Sha256::digest(body_bytes))
 }
 

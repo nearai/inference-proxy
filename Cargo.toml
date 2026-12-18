@@ -24,6 +24,8 @@ http-body-util = "0.1"
 dstack-sdk = "0.1.3"
 
 # Crypto
+hpke = { version = "0.14.1", default-features = false, features = ["aes", "alloc", "getrandom", "hkdfsha2", "mlkem", "x25519"] }
+ml-dsa = { version = "0.1.1", features = ["zeroize"] }
 k256 = { version = "0.14", features = ["ecdsa", "ecdh"] }
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 sha2 = "0.11"

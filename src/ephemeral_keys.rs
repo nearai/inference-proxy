@@ -51,6 +51,7 @@ pub(crate) fn select_signer(
     let pin = single_header(headers, MODEL_PUBLIC_KEY)?
         .ok_or_else(|| AppError::BadRequest("Ephemeral mode requires X-Model-Pub-Key".into()))?;
     let expected_len = match ctx.algo {
+        EncryptionAlgo::Pq(_) => 130,
         EncryptionAlgo::Ed25519 => 64,
         EncryptionAlgo::Ecdsa => 128,
     };
@@ -62,7 +63,9 @@ pub(crate) fn select_signer(
     let signer = available_signers
         .ok_or(AppError::EphemeralModelKeyUnavailable)?
         .signer(ctx.algo);
-    if !pin.eq_ignore_ascii_case(signer.identity().2) {
+    // PQ pins include the model name. Check them when the outer model is available.
+    if !matches!(ctx.algo, EncryptionAlgo::Pq(_)) && !pin.eq_ignore_ascii_case(signer.identity().2)
+    {
         return Err(AppError::StaleModelKey {
             fingerprint: hex::encode(Sha256::digest(pin_bytes)),
         });

@@ -18,7 +18,7 @@ pub struct AttestationQuery {
     pub signing_public_key: Option<String>,
     pub key_mode: Option<ModelKeyMode>,
     /// Include TLS certificate fingerprint in the report data.
-    /// Defaults to false; when true, report_data[..32] = SHA256(signing_address || cert_fingerprint).
+    /// The selected key mode determines how the quote binds the fingerprint.
     pub include_tls_fingerprint: Option<bool>,
 }
 
@@ -38,11 +38,10 @@ pub async fn attestation_report(
     let algo = match signing_algo {
         "ecdsa" => EncryptionAlgo::Ecdsa,
         "ed25519" => EncryptionAlgo::Ed25519,
-        _ => {
-            return Err(AppError::BadRequest(
-                "Invalid signing algorithm. Must be 'ed25519' or 'ecdsa'".into(),
-            ))
-        }
+        value => EncryptionAlgo::Pq(
+            crate::pq_v4::Profile::parse(value)
+                .ok_or_else(|| AppError::BadRequest("Invalid signing algorithm".into()))?,
+        ),
     };
     let ephemeral_signer = state
         .ephemeral_signers
@@ -54,6 +53,9 @@ pub async fn attestation_report(
                 .as_ref()
                 .ok_or(AppError::EphemeralModelKeyUnavailable)?
                 .identity(),
+            (None, EncryptionAlgo::Pq(_)) => {
+                return Err(AppError::BadRequest("PQ requires ephemeral keys".into()))
+            }
             (None, EncryptionAlgo::Ecdsa) => (
                 &state.signing.ecdsa.signing_address,
                 &state.signing.ecdsa.signing_address_bytes,
@@ -115,6 +117,12 @@ pub async fn attestation_report(
             signing_address,
             signing_algo,
             signing_public_key,
+            encryption_public_key: match &ephemeral_signer {
+                Some(crate::signing::EphemeralSigner::Pq(keys, _)) => {
+                    Some(&keys.encryption_public_key)
+                }
+                _ => None,
+            },
             signing_address_bytes,
             key_mode: query.key_mode,
             nonce: query.nonce.as_deref(),

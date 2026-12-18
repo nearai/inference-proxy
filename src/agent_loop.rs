@@ -26,7 +26,6 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
 use crate::auth::RequireAuth;
@@ -34,9 +33,11 @@ use crate::encryption::ChunkTransform;
 use crate::error::AppError;
 use crate::proxy::{
     add_direct_inference_id, content_type_is_event_stream, direct_stream_billing_id,
-    extract_json_error, make_usage_reporter, normalize_chat_chunk, record_completed_request,
-    report_stream_usage_on_finalize, tenant_context_label, StreamingGuard,
+    extract_json_error, make_usage_reporter, normalize_chat_chunk, observe_stream_id,
+    record_completed_request, report_stream_usage_on_finalize, tenant_context_label,
+    StreamingGuard,
 };
+use crate::signing::BodyHasher;
 use crate::{AppState, TracingIds};
 
 pub const WEB_CONTEXT_SEARCH_TOOL_NAME: &str = "web_context_search";
@@ -113,7 +114,7 @@ pub fn web_context_search_count(request_json: &Value) -> Result<Option<u32>, Str
 /// - `state.config.web_context_search_url` and `..._api_key` are set
 /// - `count` comes from `web_context_search_count`
 ///
-/// `request_hash` is the SHA-256 of the original wire body, used unchanged in
+/// `request_hash` is the profile-specific digest of the original wire body, used unchanged in
 /// the signed text — signature semantics match the non-loop path.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_chat_completion(
@@ -262,6 +263,7 @@ pub async fn run_chat_completion(
         };
         let mut terminal_emitted = false;
         let outcome = drive_loop(
+            signing.body_hasher(),
             LoopCtx {
                 client: &http_client,
                 upstream_url: &upstream_url,
@@ -337,9 +339,8 @@ pub async fn run_chat_completion(
                     warn!("Agent loop completed without observing a chat id; skipping signature");
                     return;
                 };
-                let response_sha256 = hex::encode(result.hasher.finalize());
-                let text = format!("{model_name}:{request_hash}:{response_sha256}");
-                match signing.sign_chat(&text) {
+                let response_digest = result.hasher.finish();
+                match signing.sign_digests(&model_name, &request_hash, &response_digest) {
                     Ok(signed) => match serde_json::to_string(&signed) {
                         Ok(signed_json) => {
                             cache.set_chat(
@@ -380,7 +381,7 @@ pub async fn run_chat_completion(
                         } => (Some(status.as_u16()), error_type.as_str()),
                         _ => (Some(502), "upstream_error"),
                     };
-                    let mut dummy_hasher = Sha256::new();
+                    let mut dummy_hasher = signing.body_hasher();
                     let _ = emit_v4_abort(
                         &tx,
                         &mut dummy_hasher,
@@ -550,7 +551,7 @@ impl UsageTally {
 
 struct LoopResult {
     chat_id: Option<String>,
-    hasher: Sha256,
+    hasher: BodyHasher,
     iterations: u32,
     terminated_by: &'static str,
     /// True only if the loop closed cleanly (model stop / max_iterations
@@ -560,13 +561,13 @@ struct LoopResult {
 }
 
 async fn drive_loop(
+    mut hasher: BodyHasher,
     ctx: LoopCtx<'_>,
     first_stream: crate::proxy::UpstreamByteStream,
     usage: &mut UsageTally,
     last_meta: &mut crate::encryption::StreamEndMetadata,
     terminal_emitted: &mut bool,
 ) -> Result<LoopResult, AppError> {
-    let mut hasher = Sha256::new();
     let mut chat_id: Option<String> = None;
     let mut model_echo: Option<String> = None;
     let mut created: Option<i64> = None;
@@ -1023,7 +1024,7 @@ fn parse_query(arguments: &str) -> Option<String> {
 
 struct IterCtx<'a> {
     tx: &'a tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    hasher: &'a mut Sha256,
+    hasher: &'a mut BodyHasher,
     chunk_transform: Option<&'a ChunkTransform>,
     stream_end_transform: Option<&'a crate::encryption::StreamEndTransform>,
     last_meta: &'a mut crate::encryption::StreamEndMetadata,
@@ -1038,6 +1039,7 @@ struct IterCtx<'a> {
     usage: &'a mut UsageTally,
 }
 
+#[derive(Default)]
 struct IterOutcome {
     chat_id: Option<String>,
     model: Option<String>,
@@ -1072,17 +1074,7 @@ async fn run_iteration(
     // partial bytes with U+FFFD permanently). We hold raw bytes until a full
     // `\n`-terminated line is in hand and only then decode.
     let mut byte_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
-    let mut outcome = IterOutcome {
-        chat_id: None,
-        model: None,
-        created: None,
-        finish_reason: None,
-        tool_calls: Vec::new(),
-        usage: IterUsage::default(),
-        saw_done: false,
-        client_disconnected: false,
-        upstream_error: None,
-    };
+    let mut outcome = IterOutcome::default();
     let mut received_upstream_chunk = false;
 
     // SSE line loop. We hold off forwarding `[DONE]` until the caller decides
@@ -1134,7 +1126,11 @@ async fn run_iteration(
                                         });
                                     }
                                 };
-                                ingest_chunk_metadata(&parsed, &mut outcome);
+                                ingest_chunk_metadata(
+                                    &parsed,
+                                    &mut outcome,
+                                    ctx.stream_end_transform.is_some(),
+                                )?;
                                 if ctx.last_meta.id.is_none() && outcome.chat_id.is_some() {
                                     ctx.last_meta.id = outcome.chat_id.clone();
                                 }
@@ -1355,7 +1351,11 @@ async fn run_iteration(
     Ok(outcome)
 }
 
-fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
+fn ingest_chunk_metadata(
+    event: &Value,
+    outcome: &mut IterOutcome,
+    strict: bool,
+) -> Result<(), AppError> {
     // SGLang and friends surface mid-stream aborts as a top-level
     // `{"error": ...}` or `{"object": "error", ...}` chunk while otherwise
     // emitting a well-formed SSE (including `[DONE]`). Capturing this via the
@@ -1367,9 +1367,9 @@ fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
         }
     }
 
-    if outcome.chat_id.is_none() {
-        outcome.chat_id = event.get("id").and_then(|v| v.as_str()).map(String::from);
-    }
+    // Each iteration has its own upstream ID. The loop rewrites it only
+    // after checking that all chunks in this iteration agree.
+    observe_stream_id(&mut outcome.chat_id, event, strict)?;
     if outcome.model.is_none() {
         outcome.model = event
             .get("model")
@@ -1425,6 +1425,7 @@ fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
             }
         }
     }
+    Ok(())
 }
 
 /// Merge incremental tool_call deltas into the cumulative list, indexed by
@@ -1518,7 +1519,7 @@ async fn send_upstream(
 async fn emit_tool_result_chunk(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     chunk_transform: Option<&ChunkTransform>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     chat_id: Option<&str>,
     model: Option<&str>,
     created: Option<i64>,
@@ -1569,7 +1570,7 @@ async fn emit_tool_result_chunk(
 async fn emit_synthetic_error_chunk(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     chunk_transform: Option<&ChunkTransform>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     chat_id: Option<&str>,
     model: Option<&str>,
     created: Option<i64>,
@@ -1612,7 +1613,7 @@ async fn emit_synthetic_error_chunk(
 async fn emit_max_iterations_terminator(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     chunk_transform: Option<&ChunkTransform>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     chat_id: Option<&str>,
     model: Option<&str>,
     created: Option<i64>,
@@ -1648,7 +1649,7 @@ async fn emit_max_iterations_terminator(
 #[allow(clippy::too_many_arguments)]
 async fn emit_v4_abort(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     stream_end_transform: Option<&crate::encryption::StreamEndTransform>,
     meta: &crate::encryption::StreamEndMetadata,
     terminal_emitted: &mut bool,
@@ -1672,7 +1673,7 @@ async fn emit_v4_abort(
 
 async fn forward_done(
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    hasher: &mut Sha256,
+    hasher: &mut BodyHasher,
     stream_end_transform: Option<&crate::encryption::StreamEndTransform>,
     terminal_emitted: &mut bool,
     chat_id: Option<&str>,
@@ -1897,6 +1898,22 @@ fn format_context_response(resp: &BraveContextResponse, max_sources: Option<u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_nonblank_chunk_id_owns_the_receipt() {
+        let mut outcome = IterOutcome::default();
+
+        for id in ["", "  ", "first", "", "first"] {
+            ingest_chunk_metadata(&json!({ "id": id }), &mut outcome, true).unwrap();
+        }
+
+        let other = json!({ "id": "second" });
+        assert!(ingest_chunk_metadata(&other, &mut outcome, true).is_err());
+        assert!(ingest_chunk_metadata(&other, &mut IterOutcome::default(), true).is_ok());
+        assert!(ingest_chunk_metadata(&other, &mut outcome, false).is_ok());
+
+        assert_eq!(outcome.chat_id.as_deref(), Some("first"));
+    }
 
     #[test]
     fn usage_tally_keeps_latest_cumulative_and_sums_calls() {

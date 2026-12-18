@@ -42,6 +42,7 @@ fn encrypt_request(
 ) -> String {
     let aad = ctx.request_aad(field).unwrap();
     let bytes = match ctx.algo {
+        EncryptionAlgo::Pq(_) => panic!("PQ requires v4"),
         EncryptionAlgo::Ecdsa => ecies::encrypt_with_aad(
             text.as_bytes(),
             &ecies::parse_client_pubkey(&hex::decode(&server.ecdsa.signing_public_key).unwrap())

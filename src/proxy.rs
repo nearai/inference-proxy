@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
@@ -1082,7 +1083,7 @@ pub struct ProxyOpts {
     pub usage_reporter: Option<UsageReporter>,
     /// What kind of usage to extract from the response.
     pub usage_type: UsageType,
-    /// Pre-computed SHA-256 hex hash of the original request body.
+    /// Pre-computed receipt digest of the original request body.
     /// When set, this hash is used in the signature instead of hashing the
     /// (possibly decrypted/modified) body that is forwarded to the backend.
     /// This matches the Python proxy behavior where signatures cover the
@@ -1128,6 +1129,14 @@ pub struct ProxyOpts {
 }
 
 impl ProxyOpts {
+    fn take_request_digest(&mut self, body: &[u8]) -> String {
+        self.request_hash.take().unwrap_or_else(|| {
+            let mut hash = self.receipt_signer().body_hasher();
+            hash.update(body);
+            hash.finish()
+        })
+    }
+
     fn receipt_signer(&self) -> crate::signing::ReceiptSigner {
         crate::encryption::receipt_signer(&self.signing, self.replay_enc.as_ref())
     }
@@ -1538,10 +1547,7 @@ async fn proxy_json_request_inner(
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
     // Hash the ORIGINAL request body for signing (before we inject stream: true).
-    let request_sha256 = opts
-        .request_hash
-        .take()
-        .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
+    let request_digest = opts.take_request_digest(&request_body);
 
     // Inject stream: true and stream_options.include_usage only for completion
     // endpoints (chat/text). Non-completion JSON routes (embeddings, rerank,
@@ -1590,6 +1596,8 @@ async fn proxy_json_request_inner(
         // Consume the SSE stream and reassemble into a non-streaming response.
         let mut assembler = StreamingResponseAssembler::new(opts.response_shape);
         let mut stream_parser = SseParser::new();
+        stream_parser.stop_at_done = opts.replay_enc.as_ref().is_some_and(|enc| enc.is_v4());
+        assembler.stop_at_done = stream_parser.stop_at_done;
         {
             use futures_util::StreamExt;
             let mut byte_stream = std::pin::pin!(response.bytes_stream());
@@ -1661,6 +1669,9 @@ async fn proxy_json_request_inner(
                     }
                 }
                 assembler.process_chunk(&chunk);
+                if stream_parser.stop_at_done && stream_parser.seen_done {
+                    break;
+                }
             }
         }
         stream_parser.finish();
@@ -1855,14 +1866,13 @@ async fn proxy_json_request_inner(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, &request_digest, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &chat_id,
@@ -1974,6 +1984,7 @@ fn merge_logprobs(slot: &mut Option<serde_json::Value>, incoming: &serde_json::V
 /// - `TextCompletion`: concatenates `choices[].text` and emits a
 ///   `text_completion` object with `choices[].text`.
 struct StreamingResponseAssembler {
+    stop_at_done: bool,
     line_buffer: String,
     /// Trailing bytes of a character split across chunks.
     utf8_carry: Vec<u8>,
@@ -2066,6 +2077,7 @@ fn merge_extra(target: &mut serde_json::Value, extra: serde_json::Map<String, se
 impl StreamingResponseAssembler {
     fn new(shape: ResponseShape) -> Self {
         Self {
+            stop_at_done: false,
             line_buffer: String::new(),
             utf8_carry: Vec::new(),
             id: None,
@@ -2103,6 +2115,10 @@ impl StreamingResponseAssembler {
                 .unwrap_or("")
                 .trim();
 
+            if self.stop_at_done && data == "[DONE]" {
+                self.line_buffer.clear();
+                break;
+            }
             if !data.is_empty() && data != "[DONE]" {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     self.ingest_event(&parsed);
@@ -2126,7 +2142,11 @@ impl StreamingResponseAssembler {
 
         // Capture top-level fields from the first event.
         if self.id.is_none() {
-            self.id = event.get("id").and_then(|v| v.as_str()).map(String::from);
+            self.id = event
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+                .map(String::from);
         }
         if self.model.is_none() {
             self.model = event
@@ -2664,10 +2684,7 @@ async fn proxy_streaming_request_inner(
     request_body: Vec<u8>,
     mut opts: ProxyOpts,
 ) -> Result<Response, AppError> {
-    let request_sha256 = opts
-        .request_hash
-        .take()
-        .unwrap_or_else(|| hex::encode(Sha256::digest(&request_body)));
+    let request_digest = opts.take_request_digest(&request_body);
 
     // The response header must be known before the provider's SSE ID arrives.
     // Billing uses this request-scoped ID; signature caching still uses the
@@ -2768,8 +2785,9 @@ async fn proxy_streaming_request_inner(
         let _backend_guard = backend_guard;
 
         let mut byte_stream = std::pin::pin!(byte_stream);
-        let mut hasher = Sha256::new();
+        let mut hasher = signing.body_hasher();
         let mut parser = SseParser::new();
+        parser.stop_at_done = stream_end_transform.is_some();
         let mut upstream_error = false;
         let mut error_event_seen = false;
         let mut downstream_closed = false;
@@ -2856,6 +2874,9 @@ async fn proxy_streaming_request_inner(
                             }
                             if transformer.aborted {
                                 error_event_seen = true;
+                                break;
+                            }
+                            if transformer.is_v4() && transformer.terminal_emitted {
                                 break;
                             }
                         }
@@ -3026,35 +3047,35 @@ async fn proxy_streaming_request_inner(
 
         // Only sign and cache for a fully completed stream
         if completed_cleanly {
-            let response_sha256 = hex::encode(hasher.finalize());
+            let response_digest = hasher.finish();
             if let Some(ref id) = parser.chat_id {
-                let text = format!("{model_name}:{request_sha256}:{response_sha256}");
-                let signature_cached = match signing.sign_chat(&text) {
-                    Ok(signed) => match serde_json::to_string(&signed) {
-                        Ok(signed_json) => {
-                            cache.set_chat(
-                                id,
-                                &signed_json,
-                                signature_owner(usage_reporter.as_ref()),
-                            );
-                            true
-                        }
+                let signature_cached =
+                    match signing.sign_digests(&model_name, &request_digest, &response_digest) {
+                        Ok(signed) => match serde_json::to_string(&signed) {
+                            Ok(signed_json) => {
+                                cache.set_chat(
+                                    id,
+                                    &signed_json,
+                                    signature_owner(usage_reporter.as_ref()),
+                                );
+                                true
+                            }
+                            Err(_) => {
+                                error!(
+                                    error_kind = "serialization",
+                                    "Failed to serialize streaming signature"
+                                );
+                                false
+                            }
+                        },
                         Err(_) => {
                             error!(
-                                error_kind = "serialization",
-                                "Failed to serialize streaming signature"
+                                error_kind = "signing",
+                                "Signing failed for streaming response"
                             );
                             false
                         }
-                    },
-                    Err(_) => {
-                        error!(
-                            error_kind = "signing",
-                            "Signing failed for streaming response"
-                        );
-                        false
-                    }
-                };
+                    };
 
                 if signature_cached {
                     let (input_tokens, output_tokens) = parser.usage.unwrap_or((0, 0));
@@ -3141,6 +3162,34 @@ pub(crate) fn mirror_reasoning_usage(usage: &mut serde_json::Value) {
             .entry("reasoning_tokens")
             .or_insert_with(|| serde_json::Value::from(reasoning_tokens));
     }
+}
+
+/// Keep the first usable ID. A v4 stream binds all frames to that one ID.
+pub(crate) fn observe_stream_id(
+    first: &mut Option<String>,
+    event: &serde_json::Value,
+    strict: bool,
+) -> Result<(), AppError> {
+    let Some(id) = event
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Ok(());
+    };
+
+    match first {
+        None => *first = Some(id.to_owned()),
+        Some(previous) if strict && previous != id => {
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Inconsistent upstream stream ID".to_string(),
+                error_type: "upstream_stream_error".to_string(),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Normalize OpenAI-compat chat completion streaming chunks emitted by upstream
@@ -3283,14 +3332,14 @@ impl SseTransformer {
         meta
     }
 
-    fn capture_meta(&mut self, parsed: &serde_json::Value) {
+    fn capture_meta(&mut self, parsed: &serde_json::Value) -> Result<(), AppError> {
         if Self::is_error_event(parsed) {
             self.error_seen = true;
-            return;
+            return Ok(());
         }
-        if let Some(id) = parsed.get("id").and_then(|v| v.as_str()) {
-            self.last_meta.id = Some(id.to_string());
-        }
+
+        let strict = self.is_v4();
+        observe_stream_id(&mut self.last_meta.id, parsed, strict)?;
         if let Some(obj) = parsed.get("object").and_then(|v| v.as_str()) {
             self.last_meta.object = Some(obj.to_string());
         }
@@ -3300,6 +3349,7 @@ impl SseTransformer {
         if let Some(model) = parsed.get("model").and_then(|v| v.as_str()) {
             self.last_meta.model = Some(model.to_string());
         }
+        Ok(())
     }
 
     fn emit_stream_end_if_needed(&mut self, output: &mut String) -> Result<(), AppError> {
@@ -3476,7 +3526,9 @@ impl SseTransformer {
                         }
                     };
                     self.normalize_chunk(&mut parsed);
-                    self.capture_meta(&parsed);
+                    if let Err(err) = self.capture_meta(&parsed) {
+                        return Err(ChunkTransformError::new(output, err));
+                    }
                     let ending = &full_line[trimmed.len()..];
                     if Self::is_error_event(&parsed) {
                         match self.emit_stream_abort_if_needed(&parsed, &mut output) {
@@ -3567,7 +3619,7 @@ impl SseTransformer {
                     AppError::Internal(anyhow::anyhow!("Failed to parse SSE data line: {e}"))
                 })?;
                 self.normalize_chunk(&mut parsed);
-                self.capture_meta(&parsed);
+                self.capture_meta(&parsed)?;
                 let mut output = String::new();
                 let ending = &remaining[trimmed.len()..];
                 if Self::is_error_event(&parsed)
@@ -3706,14 +3758,13 @@ async fn proxy_multipart_request_inner(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, request_sha256, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &response_id,
@@ -3870,14 +3921,13 @@ pub(crate) async fn sign_and_cache_json_response(
     // Serialize with compact separators (matching Python's separators=(",",":"))
     let final_body =
         serde_json::to_string(&response_data).map_err(|e| AppError::Internal(e.into()))?;
-    let response_sha256 = hex::encode(Sha256::digest(final_body.as_bytes()));
-
-    // Sign and cache
-    let text = format!("{}:{request_sha256}:{response_sha256}", opts.model_name);
-    let signed = opts.receipt_signer().sign_chat(&text).map_err(|e| {
-        error!(error_kind = "signing", "Signing failed");
-        AppError::Internal(e)
-    })?;
+    let signed = opts
+        .receipt_signer()
+        .sign_body(&opts.model_name, request_sha256, final_body.as_bytes())
+        .map_err(|e| {
+            error!(error_kind = "signing", "Signing failed");
+            AppError::Internal(e)
+        })?;
     let signed_json = serde_json::to_string(&signed).map_err(|e| AppError::Internal(e.into()))?;
     opts.cache.set_chat(
         &chat_id,
@@ -3939,6 +3989,7 @@ pub struct SseParser {
     utf8_carry: Vec<u8>,
     pub chat_id: Option<String>,
     pub seen_done: bool,
+    stop_at_done: bool,
     /// Whether the stream has emitted client-visible generation progress.
     /// A role-only chat chunk is metadata, not progress: vLLM emits it before
     /// hidden reasoning and may then remain byte-silent for an unbounded time.
@@ -3968,6 +4019,7 @@ impl SseParser {
             utf8_carry: Vec::new(),
             chat_id: None,
             seen_done: false,
+            stop_at_done: false,
             seen_generation_progress: false,
             seen_generation_output: false,
             usage: None,
@@ -3983,6 +4035,9 @@ impl SseParser {
     }
 
     pub fn process_chunk(&mut self, chunk: &[u8]) -> bool {
+        if self.stop_at_done && self.seen_done {
+            return false;
+        }
         push_utf8_chunk(&mut self.line_buffer, &mut self.utf8_carry, chunk);
 
         let mut chunk_has_generation_progress = false;
@@ -4023,7 +4078,9 @@ impl SseParser {
                     let id = if self.chat_id.is_none() {
                         parsed
                             .get("id")
-                            .and_then(|id| id.as_str().map(String::from))
+                            .and_then(|id| id.as_str())
+                            .filter(|id| !id.trim().is_empty())
+                            .map(String::from)
                     } else {
                         None
                     };
@@ -4079,6 +4136,11 @@ impl SseParser {
 
             if is_done {
                 self.seen_done = true;
+                if self.stop_at_done {
+                    self.line_buffer.clear();
+                    self.utf8_carry.clear();
+                    break;
+                }
             }
             if let Some(id) = extracted_id {
                 self.chat_id = Some(id);
@@ -5605,6 +5667,23 @@ data: [DONE]
     }
 
     #[test]
+    fn v4_metadata_ignores_ids_after_done_at_every_split() {
+        let stream = b"data: [DONE]\r\n\r\ndata: {\"id\":\"late\"}\n\n";
+
+        for split in 0..=stream.len() {
+            let mut parser = SseParser::new();
+            parser.stop_at_done = true;
+
+            parser.process_chunk(&stream[..split]);
+            parser.process_chunk(&stream[split..]);
+            parser.finish();
+
+            assert!(parser.seen_done);
+            assert!(parser.chat_id.is_none());
+        }
+    }
+
+    #[test]
     fn test_sse_parser_done_split_across_chunks() {
         let mut parser = SseParser::new();
         parser.process_chunk(b"data: {\"id\":\"chat-2\"}\n\ndata: [DO");
@@ -6263,6 +6342,7 @@ data: [DONE]
             let ctx = EncryptionContext {
                 algo: EncryptionAlgo::Ed25519,
                 client_pub_key: client_pub,
+                pq_bundle: None,
                 version: 4,
                 encrypt_all_fields: true,
             };

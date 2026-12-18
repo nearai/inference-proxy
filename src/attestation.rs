@@ -598,6 +598,7 @@ pub fn spawn_cache_refresh_task(
                             signing_address: &signing_address,
                             signing_algo: algo,
                             signing_public_key: &signing_public_key,
+                            encryption_public_key: None,
                             signing_address_bytes: &signing_address_bytes,
                             key_mode,
                             nonce: None,
@@ -640,6 +641,7 @@ pub fn spawn_cache_refresh_task(
                                 signing_address: &signing_address,
                                 signing_algo: algo,
                                 signing_public_key: &signing_public_key,
+                                encryption_public_key: None,
                                 signing_address_bytes: &signing_address_bytes,
                                 key_mode,
                                 nonce: None,
@@ -1159,6 +1161,7 @@ pub struct AttestationParams<'a> {
     pub signing_address: &'a str,
     pub signing_algo: &'a str,
     pub signing_public_key: &'a str,
+    pub encryption_public_key: Option<&'a str>,
     pub signing_address_bytes: &'a [u8],
     pub key_mode: Option<crate::types::ModelKeyMode>,
     pub nonce: Option<&'a str>,
@@ -1408,15 +1411,29 @@ async fn generate_attestation_inner(
         .map_err(|e| {
             AttestationError::Internal(anyhow::anyhow!("bad cert fingerprint hex: {e}"))
         })?;
-    let report_data = match params.key_mode {
-        Some(crate::types::ModelKeyMode::Ephemeral) => build_ephemeral_report_data(
+    let report_data = match (params.key_mode, params.encryption_public_key) {
+        (Some(crate::types::ModelKeyMode::Ephemeral), Some(encryption)) => {
+            let profile = crate::pq_v4::Profile::parse(params.signing_algo)
+                .ok_or_else(|| anyhow::anyhow!("Invalid PQ signing profile"))?;
+            profile
+                .report_data(
+                    &hex::decode(encryption).map_err(anyhow::Error::from)?,
+                    &hex::decode(params.signing_public_key).map_err(anyhow::Error::from)?,
+                    params.model_name,
+                    &nonce_bytes,
+                    fp_bytes.as_deref(),
+                )?
+                .to_vec()
+        }
+        (None, Some(_)) => return Err(anyhow::anyhow!("PQ requires ephemeral keys").into()),
+        (Some(crate::types::ModelKeyMode::Ephemeral), None) => build_ephemeral_report_data(
             params.signing_algo,
             &hex::decode(params.signing_public_key).map_err(anyhow::Error::from)?,
             params.model_name,
             &nonce_bytes,
             fp_bytes.as_deref(),
         )?,
-        None => build_report_data(
+        (None, None) => build_report_data(
             params.signing_address_bytes,
             &nonce_bytes,
             fp_bytes.as_deref(),
@@ -1469,6 +1486,7 @@ async fn generate_attestation_inner(
         signing_address: params.signing_address.to_string(),
         signing_algo: params.signing_algo.to_string(),
         signing_public_key: params.signing_public_key.to_string(),
+        encryption_public_key: params.encryption_public_key.map(str::to_owned),
         key_mode: params.key_mode,
         request_nonce: nonce_hex,
         intel_quote: cvm_evidence.intel_quote,
@@ -2064,6 +2082,7 @@ mod tests {
             signing_address: "0xtest".to_string(),
             signing_algo: algo.to_string(),
             signing_public_key: "pk".to_string(),
+            encryption_public_key: None,
             key_mode: None,
             request_nonce: nonce.to_string(),
             intel_quote: "quote".to_string(),
@@ -2097,6 +2116,7 @@ mod tests {
             signing_algo: "ecdsa",
             signing_address: "test",
             signing_public_key: "test",
+            encryption_public_key: None,
             signing_address_bytes: &[1; 20],
             key_mode: None,
             gpu_no_hw_mode: true,

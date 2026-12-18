@@ -11,6 +11,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use futures_util::{stream, StreamExt};
 use hpke::{
     aead::AesGcm256, kdf::HkdfSha256, kem::XWing, Deserializable, Kem, OpModeS, Serializable,
 };
@@ -25,14 +26,28 @@ use vllm_proxy_rs::{
     signing::EphemeralSigners,
 };
 
-const PATH: &str = "/v1/chat/completions";
+const CHAT: &str = "/v1/chat/completions";
+const TEXT: &str = "/v1/completions";
 const MODEL: &str = "test-model";
 
-async fn model(Json(input): Json<Value>) -> axum::response::Response {
-    assert_eq!(input["messages"][0]["content"], "ping");
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Json,
+    Stream,
+    ConflictingId,
+}
+
+async fn model(Json(input): Json<Value>, scenario: Scenario) -> axum::response::Response {
+    let text = input.get("prompt").is_some();
+    let prompt = if text {
+        &input["prompt"]
+    } else {
+        &input["messages"][0]["content"]
+    };
+    assert_eq!(prompt, "ping");
     let id = "chatcmpl-pq";
     if input["stream"] == true {
-        let event = json!({
+        let mut event = json!({
             "id": id,
             "object": "chat.completion.chunk",
             "model": MODEL,
@@ -43,9 +58,32 @@ async fn model(Json(input): Json<Value>) -> axum::response::Response {
                 "finish_reason": "stop"
             }]
         });
+        if text {
+            event["object"] = json!("text_completion");
+            let choice = &mut event["choices"][0];
+            choice["text"] = choice["delta"]["content"].take();
+            choice.as_object_mut().unwrap().remove("delta");
+        }
+
+        let mut last = event.clone();
+        last["id"] = match scenario {
+            Scenario::ConflictingId => json!("other"),
+            _ => json!("  "),
+        };
+        let mut data = format!(
+            "data: {{\"id\":\"\",\"choices\":[]}}\n\ndata: {event}\n\ndata: {last}\n\ndata: [DONE]\n\n"
+        );
+        if scenario != Scenario::ConflictingId {
+            let mut tail = event.clone();
+            tail["error"] = json!("late");
+            data.push_str(&format!("data: {tail}\n\n"));
+        }
+
+        // Leave the upstream connection open after the terminal record.
+        let chunks = stream::iter([Ok::<_, std::io::Error>(data)]).chain(stream::pending());
         return (
             [("content-type", "text/event-stream")],
-            format!("data: {{\"id\":\"\",\"choices\":[]}}\n\ndata: {event}\n\ndata: {{\"id\":\"  \",\"choices\":[]}}\n\ndata: [DONE]\n\n"),
+            Body::from_stream(chunks),
         )
             .into_response();
     }
@@ -72,11 +110,25 @@ fn check_signature<P: MlDsaParams>(key: &str, signature: &[u8], text: &str) {
 
 #[tokio::test]
 async fn pq_v4_roundtrip() {
+    for path in [CHAT, TEXT] {
+        for scenario in [Scenario::Json, Scenario::Stream, Scenario::ConflictingId] {
+            let (app, signers) = fixture(path, scenario).await;
+            for profile in [Profile::MlDsa65, Profile::MlDsa87] {
+                let test = roundtrip(&app, &signers, profile, path, scenario);
+                tokio::time::timeout(std::time::Duration::from_secs(10), test)
+                    .await
+                    .expect("a complete response must not wait for upstream EOF");
+            }
+        }
+    }
+}
+
+async fn fixture(path: &str, scenario: Scenario) -> (Router, EphemeralSigners) {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = Router::new().route(PATH, post(model));
+    let upstream = Router::new().route(path, post(move |input| model(input, scenario)));
     tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let signers = EphemeralSigners::generate();
     let app = common::build_test_app(
@@ -86,14 +138,18 @@ async fn pq_v4_roundtrip() {
             ..Default::default()
         },
     );
-    for profile in [Profile::MlDsa65, Profile::MlDsa87] {
-        for stream in [false, true] {
-            roundtrip(&app, &signers, profile, stream).await;
-        }
-    }
+    (app, signers)
 }
 
-async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, stream: bool) {
+async fn roundtrip(
+    app: &Router,
+    signers: &EphemeralSigners,
+    profile: Profile,
+    path: &str,
+    scenario: Scenario,
+) {
+    let stream = scenario != Scenario::Json;
+    let conflict = scenario == Scenario::ConflictingId;
     let keys = &signers.pq;
     let pin = keys.bundle(profile, MODEL).unwrap();
     let public =
@@ -105,7 +161,7 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         &[profile.suite()],
         &pin,
         &[0],
-        PATH.as_bytes(),
+        path.as_bytes(),
         &[0],
         MODEL.as_bytes(),
         &[0, u8::from(stream)],
@@ -118,12 +174,13 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let inner = serde_json::to_vec(&json!({
-        "model": MODEL,
-        "stream": stream,
-        "messages": [{"role": "user", "content": "ping"}],
-    }))
-    .unwrap();
+    let mut input = json!({"model": MODEL, "stream": stream});
+    if path == TEXT {
+        input["prompt"] = json!("ping");
+    } else {
+        input["messages"] = json!([{"role": "user", "content": "ping"}]);
+    }
+    let inner = serde_json::to_vec(&input).unwrap();
     let mut frame = [
         &[4u8][..],
         &time.to_be_bytes(),
@@ -150,7 +207,7 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         .headers()["authorization"]
         .clone();
     let send = |pin: &[u8], algo: &str| {
-        Request::post(PATH)
+        Request::post(path)
             .header("authorization", auth.clone())
             .header("content-type", "application/json")
             .header("x-encryption-version", "4")
@@ -188,7 +245,6 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
     }
 
     for (name, value) in [
-        ("x-gateway-signing-algo", profile.name()),
         ("x-client-pub-key", "00"),
         ("x-key-mode", "ephemeral"),
         ("x-model-pub-key", "00"),
@@ -221,9 +277,10 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         String::from_utf8_lossy(&bytes)
     );
     let events = if stream {
-        std::str::from_utf8(&bytes)
-            .unwrap()
-            .lines()
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(wire.ends_with("data: [DONE]\n\n"));
+        assert_eq!(wire.matches("[DONE]").count(), 1);
+        wire.lines()
             .filter_map(|line| line.strip_prefix("data: "))
             .filter(|line| *line != "[DONE]")
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -231,10 +288,16 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
     } else {
         vec![serde_json::from_slice(&bytes).unwrap()]
     };
-    assert_eq!(events.len(), if stream { 4 } else { 1 });
+    let expected = match scenario {
+        Scenario::Json => 1,
+        Scenario::Stream => 4,
+        Scenario::ConflictingId => 3,
+    };
+    assert_eq!(events.len(), expected);
     for (seq, event) in events.iter().enumerate() {
         let (name, kind, terminal) = match (stream, seq) {
             (false, _) => ("encrypted_response", FrameKind::Response, true),
+            (true, 2) if conflict => ("encrypted_abort", FrameKind::StreamAbort, true),
             (true, 0..=2) => ("encrypted_event", FrameKind::StreamEvent, false),
             (true, _) => ("encrypted_end", FrameKind::StreamEnd, true),
         };
@@ -258,7 +321,7 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
             &pin,
             &id,
             salt,
-            PATH,
+            path,
             stream,
             kind,
             seq as u64,
@@ -276,7 +339,12 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
         let inner = &frame[4..4 + len];
         assert!(frame[4 + len..].iter().all(|byte| *byte == 0));
-        if stream && matches!(seq, 0 | 2) {
+        if conflict && seq == 2 {
+            let aborted: Value = serde_json::from_slice(inner).unwrap();
+
+            assert_eq!(aborted["chunk_count"], 2);
+            assert!(aborted["error"].is_object());
+        } else if stream && matches!(seq, 0 | 2) {
             let decrypted: Value = serde_json::from_slice(inner).unwrap();
 
             assert!(decrypted.get("id").is_none());
@@ -310,6 +378,10 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
     .body(Body::empty())
     .unwrap();
     let receipt = app.clone().oneshot(lookup).await.unwrap();
+    if conflict {
+        assert_eq!(receipt.status(), StatusCode::NOT_FOUND);
+        return;
+    }
     assert_eq!(receipt.status(), StatusCode::OK);
 
     let receipt: Value =
@@ -321,7 +393,7 @@ async fn roundtrip(app: &Router, signers: &EphemeralSigners, profile: Profile, s
         address,
         hex::encode(pin),
         hex::encode(id),
-        PATH,
+        path,
         MODEL,
         stream,
         "success",

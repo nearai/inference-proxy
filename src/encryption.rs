@@ -217,8 +217,6 @@ pub fn extract_encryption_context_with_min_version(
 
     if headers.get_all("x-signing-algo").iter().count() > 1
         || headers.get_all("x-encryption-version").iter().count() > 1
-        || (headers.contains_key("x-gateway-signing-algo")
-            && (headers.contains_key("x-signing-algo") || parsed_version.is_some()))
     {
         return Err(AppError::BadRequest("Ambiguous encryption headers".into()));
     }

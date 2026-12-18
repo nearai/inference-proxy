@@ -1596,6 +1596,8 @@ async fn proxy_json_request_inner(
         // Consume the SSE stream and reassemble into a non-streaming response.
         let mut assembler = StreamingResponseAssembler::new(opts.response_shape);
         let mut stream_parser = SseParser::new();
+        stream_parser.stop_at_done = opts.replay_enc.as_ref().is_some_and(|enc| enc.is_v4());
+        assembler.stop_at_done = stream_parser.stop_at_done;
         {
             use futures_util::StreamExt;
             let mut byte_stream = std::pin::pin!(response.bytes_stream());
@@ -1667,6 +1669,9 @@ async fn proxy_json_request_inner(
                     }
                 }
                 assembler.process_chunk(&chunk);
+                if stream_parser.stop_at_done && stream_parser.seen_done {
+                    break;
+                }
             }
         }
         stream_parser.finish();
@@ -1979,6 +1984,7 @@ fn merge_logprobs(slot: &mut Option<serde_json::Value>, incoming: &serde_json::V
 /// - `TextCompletion`: concatenates `choices[].text` and emits a
 ///   `text_completion` object with `choices[].text`.
 struct StreamingResponseAssembler {
+    stop_at_done: bool,
     line_buffer: String,
     /// Trailing bytes of a character split across chunks.
     utf8_carry: Vec<u8>,
@@ -2071,6 +2077,7 @@ fn merge_extra(target: &mut serde_json::Value, extra: serde_json::Map<String, se
 impl StreamingResponseAssembler {
     fn new(shape: ResponseShape) -> Self {
         Self {
+            stop_at_done: false,
             line_buffer: String::new(),
             utf8_carry: Vec::new(),
             id: None,
@@ -2108,6 +2115,10 @@ impl StreamingResponseAssembler {
                 .unwrap_or("")
                 .trim();
 
+            if self.stop_at_done && data == "[DONE]" {
+                self.line_buffer.clear();
+                break;
+            }
             if !data.is_empty() && data != "[DONE]" {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                     self.ingest_event(&parsed);
@@ -2776,6 +2787,7 @@ async fn proxy_streaming_request_inner(
         let mut byte_stream = std::pin::pin!(byte_stream);
         let mut hasher = signing.body_hasher();
         let mut parser = SseParser::new();
+        parser.stop_at_done = stream_end_transform.is_some();
         let mut upstream_error = false;
         let mut error_event_seen = false;
         let mut downstream_closed = false;
@@ -2862,6 +2874,9 @@ async fn proxy_streaming_request_inner(
                             }
                             if transformer.aborted {
                                 error_event_seen = true;
+                                break;
+                            }
+                            if transformer.is_v4() && transformer.terminal_emitted {
                                 break;
                             }
                         }
@@ -3149,6 +3164,34 @@ pub(crate) fn mirror_reasoning_usage(usage: &mut serde_json::Value) {
     }
 }
 
+/// Keep the first usable ID. A v4 stream binds all frames to that one ID.
+pub(crate) fn observe_stream_id(
+    first: &mut Option<String>,
+    event: &serde_json::Value,
+    strict: bool,
+) -> Result<(), AppError> {
+    let Some(id) = event
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Ok(());
+    };
+
+    match first {
+        None => *first = Some(id.to_owned()),
+        Some(previous) if strict && previous != id => {
+            return Err(AppError::UpstreamParsed {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Inconsistent upstream stream ID".to_string(),
+                error_type: "upstream_stream_error".to_string(),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Normalize OpenAI-compat chat completion streaming chunks emitted by upstream
 /// reasoning parsers that use the non-standard `delta.reasoning` field
 /// (vLLM `qwen3` parser as of v0.10) so downstream clients see the standard
@@ -3289,18 +3332,14 @@ impl SseTransformer {
         meta
     }
 
-    fn capture_meta(&mut self, parsed: &serde_json::Value) {
+    fn capture_meta(&mut self, parsed: &serde_json::Value) -> Result<(), AppError> {
         if Self::is_error_event(parsed) {
             self.error_seen = true;
-            return;
+            return Ok(());
         }
-        if let Some(id) = parsed
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|id| !id.trim().is_empty())
-        {
-            self.last_meta.id.get_or_insert_with(|| id.to_owned());
-        }
+
+        let strict = self.is_v4();
+        observe_stream_id(&mut self.last_meta.id, parsed, strict)?;
         if let Some(obj) = parsed.get("object").and_then(|v| v.as_str()) {
             self.last_meta.object = Some(obj.to_string());
         }
@@ -3310,6 +3349,7 @@ impl SseTransformer {
         if let Some(model) = parsed.get("model").and_then(|v| v.as_str()) {
             self.last_meta.model = Some(model.to_string());
         }
+        Ok(())
     }
 
     fn emit_stream_end_if_needed(&mut self, output: &mut String) -> Result<(), AppError> {
@@ -3486,7 +3526,9 @@ impl SseTransformer {
                         }
                     };
                     self.normalize_chunk(&mut parsed);
-                    self.capture_meta(&parsed);
+                    if let Err(err) = self.capture_meta(&parsed) {
+                        return Err(ChunkTransformError::new(output, err));
+                    }
                     let ending = &full_line[trimmed.len()..];
                     if Self::is_error_event(&parsed) {
                         match self.emit_stream_abort_if_needed(&parsed, &mut output) {
@@ -3577,7 +3619,7 @@ impl SseTransformer {
                     AppError::Internal(anyhow::anyhow!("Failed to parse SSE data line: {e}"))
                 })?;
                 self.normalize_chunk(&mut parsed);
-                self.capture_meta(&parsed);
+                self.capture_meta(&parsed)?;
                 let mut output = String::new();
                 let ending = &remaining[trimmed.len()..];
                 if Self::is_error_event(&parsed)
@@ -3947,6 +3989,7 @@ pub struct SseParser {
     utf8_carry: Vec<u8>,
     pub chat_id: Option<String>,
     pub seen_done: bool,
+    stop_at_done: bool,
     /// Whether the stream has emitted client-visible generation progress.
     /// A role-only chat chunk is metadata, not progress: vLLM emits it before
     /// hidden reasoning and may then remain byte-silent for an unbounded time.
@@ -3976,6 +4019,7 @@ impl SseParser {
             utf8_carry: Vec::new(),
             chat_id: None,
             seen_done: false,
+            stop_at_done: false,
             seen_generation_progress: false,
             seen_generation_output: false,
             usage: None,
@@ -3991,6 +4035,9 @@ impl SseParser {
     }
 
     pub fn process_chunk(&mut self, chunk: &[u8]) -> bool {
+        if self.stop_at_done && self.seen_done {
+            return false;
+        }
         push_utf8_chunk(&mut self.line_buffer, &mut self.utf8_carry, chunk);
 
         let mut chunk_has_generation_progress = false;
@@ -4089,6 +4136,11 @@ impl SseParser {
 
             if is_done {
                 self.seen_done = true;
+                if self.stop_at_done {
+                    self.line_buffer.clear();
+                    self.utf8_carry.clear();
+                    break;
+                }
             }
             if let Some(id) = extracted_id {
                 self.chat_id = Some(id);
@@ -5612,6 +5664,23 @@ data: [DONE]
         );
         assert!(progress);
         assert!(parser.seen_generation_progress);
+    }
+
+    #[test]
+    fn v4_metadata_ignores_ids_after_done_at_every_split() {
+        let stream = b"data: [DONE]\r\n\r\ndata: {\"id\":\"late\"}\n\n";
+
+        for split in 0..=stream.len() {
+            let mut parser = SseParser::new();
+            parser.stop_at_done = true;
+
+            parser.process_chunk(&stream[..split]);
+            parser.process_chunk(&stream[split..]);
+            parser.finish();
+
+            assert!(parser.seen_done);
+            assert!(parser.chat_id.is_none());
+        }
     }
 
     #[test]

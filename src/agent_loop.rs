@@ -33,8 +33,9 @@ use crate::encryption::ChunkTransform;
 use crate::error::AppError;
 use crate::proxy::{
     add_direct_inference_id, content_type_is_event_stream, direct_stream_billing_id,
-    extract_json_error, make_usage_reporter, normalize_chat_chunk, record_completed_request,
-    report_stream_usage_on_finalize, tenant_context_label, StreamingGuard,
+    extract_json_error, make_usage_reporter, normalize_chat_chunk, observe_stream_id,
+    record_completed_request, report_stream_usage_on_finalize, tenant_context_label,
+    StreamingGuard,
 };
 use crate::signing::BodyHasher;
 use crate::{AppState, TracingIds};
@@ -1125,7 +1126,11 @@ async fn run_iteration(
                                         });
                                     }
                                 };
-                                ingest_chunk_metadata(&parsed, &mut outcome);
+                                ingest_chunk_metadata(
+                                    &parsed,
+                                    &mut outcome,
+                                    ctx.stream_end_transform.is_some(),
+                                )?;
                                 if ctx.last_meta.id.is_none() && outcome.chat_id.is_some() {
                                     ctx.last_meta.id = outcome.chat_id.clone();
                                 }
@@ -1346,7 +1351,11 @@ async fn run_iteration(
     Ok(outcome)
 }
 
-fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
+fn ingest_chunk_metadata(
+    event: &Value,
+    outcome: &mut IterOutcome,
+    strict: bool,
+) -> Result<(), AppError> {
     // SGLang and friends surface mid-stream aborts as a top-level
     // `{"error": ...}` or `{"object": "error", ...}` chunk while otherwise
     // emitting a well-formed SSE (including `[DONE]`). Capturing this via the
@@ -1358,13 +1367,9 @@ fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
         }
     }
 
-    if outcome.chat_id.is_none() {
-        outcome.chat_id = event
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .map(String::from);
-    }
+    // Each iteration has its own upstream ID. The loop rewrites it only
+    // after checking that all chunks in this iteration agree.
+    observe_stream_id(&mut outcome.chat_id, event, strict)?;
     if outcome.model.is_none() {
         outcome.model = event
             .get("model")
@@ -1420,6 +1425,7 @@ fn ingest_chunk_metadata(event: &Value, outcome: &mut IterOutcome) {
             }
         }
     }
+    Ok(())
 }
 
 /// Merge incremental tool_call deltas into the cumulative list, indexed by
@@ -1897,9 +1903,14 @@ mod tests {
     fn first_nonblank_chunk_id_owns_the_receipt() {
         let mut outcome = IterOutcome::default();
 
-        for id in ["", "  ", "first", "second"] {
-            ingest_chunk_metadata(&serde_json::json!({ "id": id }), &mut outcome);
+        for id in ["", "  ", "first", "", "first"] {
+            ingest_chunk_metadata(&json!({ "id": id }), &mut outcome, true).unwrap();
         }
+
+        let other = json!({ "id": "second" });
+        assert!(ingest_chunk_metadata(&other, &mut outcome, true).is_err());
+        assert!(ingest_chunk_metadata(&other, &mut IterOutcome::default(), true).is_ok());
+        assert!(ingest_chunk_metadata(&other, &mut outcome, false).is_ok());
 
         assert_eq!(outcome.chat_id.as_deref(), Some("first"));
     }

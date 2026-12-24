@@ -4113,6 +4113,7 @@ dependencies = [
  "hpke",
  "http-body",
  "http-body-util",
+ "ipnet",
  "jiff",
  "k256",
  "metrics",

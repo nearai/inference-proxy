@@ -1,0 +1,262 @@
+name: PR review
+
+# First-pass review: comments only, never an approval. Main's copy of this file and of .github/pr-review/ runs; the
+# pull request is read as data and never executed.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] PR head is data only; same-repository PRs only.
+    workflows: [PR review request]
+    types: [completed]
+  issue_comment: # zizmor: ignore[dangerous-triggers] the gate checks write permission first.
+    types: [created]
+
+permissions: {}
+
+jobs:
+  # No secrets, no checkout: a rejected comment never reaches the review job's concurrency group.
+  gate:
+    name: gate
+    if: |
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.head_repository.full_name == github.repository) ||
+      (github.event.issue.pull_request &&
+       contains(github.event.comment.body, '@claude review'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      pr: ${{ steps.check.outputs.pr }}
+      head: ${{ steps.check.outputs.head }}
+      budget: ${{ steps.check.outputs.budget }}
+    steps:
+      - id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
+        with:
+          script: |
+            const c = context.payload.comment;
+            let number = context.issue.number;
+            let sha;
+            if (c) {
+              const { data: a } = await github.rest.repos.getCollaboratorPermissionLevel({ ...context.repo, username: c.user.login });
+              if (c.user.type === 'Bot' || !['admin', 'write'].includes(a.permission)) return core.notice('Skipped: no write permission.');
+            } else {
+              // Only the head SHA is taken from the payload.
+              sha = context.payload.workflow_run.head_sha;
+              const { data } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ ...context.repo, commit_sha: sha });
+              const open = data.filter((p) => p.state === 'open' && p.head.sha === sha && p.base.ref === 'main');
+              if (open.length !== 1) return core.notice('Skipped: no single open PR into main has this head.');
+              number = open[0].number;
+            }
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            const skip = [pr.state !== 'open', pr.draft, pr.user.type === 'Bot',
+              pr.head.repo?.full_name !== `${context.repo.owner}/${context.repo.repo}`,
+              pr.base.ref !== 'main', sha !== undefined && pr.head.sha !== sha];
+            if (skip.some(Boolean)) return core.notice('Skipped: not an open, non-draft, same-repo PR into main at this head.');
+            core.setOutput('run', 'true');
+            core.setOutput('pr', String(pr.number));
+            core.setOutput('head', pr.head.sha);
+            // Minutes by PR size: review step, then job (adds the finishing turn and post). No turn cap.
+            const size = pr.additions + pr.deletions;
+            const [step, job] = size <= 1500 ? [15, 23] : size <= 4000 ? [20, 28] : size <= 10000 ? [25, 33] : [32, 40];
+            core.setOutput('budget', JSON.stringify({ step, job }));
+
+  review:
+    name: review
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        reviewer: [correctness]
+    concurrency:
+      group: pr-review-${{ needs.gate.outputs.pr }}-${{ matrix.reviewer }}
+      cancel-in-progress: true
+    environment: pr-review
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.gate.outputs.budget).job }}
+    permissions:
+      contents: read
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - id: key
+        env:
+          KEY: ${{ secrets.NEARAI_REVIEW_API_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::NEARAI_REVIEW_API_KEY is empty; it belongs in the main-only pr-review environment"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.head }}
+          path: pr-head
+          persist-credentials: false
+
+      - run: test -s ".github/pr-review/$REVIEWER.md"
+        env:
+          REVIEWER: ${{ matrix.reviewer }}
+
+      # Nothing in pr-head/ may act as configuration or instructions for Claude Code or git, at any depth.
+      - name: strip config files and symlinks from the PR head
+        run: |
+          find pr-head -depth \( -name .git -o -name .claude -o -name .mcp.json -o -name .claude.json -o -name 'CLAUDE*.md' \
+            -o -name 'AGENTS*.md' -o -name .gitmodules -o -name .gitignore -o -name .ignore -o -name .rgignore \
+            -o -name .ripgreprc \) -exec rm -rf {} +
+          find pr-head -type l -delete
+
+      - name: write pr-data/
+        id: data
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
+        env:
+          PR: ${{ needs.gate.outputs.pr }}
+          HEAD: ${{ needs.gate.outputs.head }}
+        with:
+          script: |
+            const fs = require('fs');
+            const pr = { ...context.repo, pull_number: Number(process.env.PR) };
+            const { data } = await github.rest.pulls.get(pr);
+            if (data.head.sha !== process.env.HEAD) throw new Error('The PR head moved after the gate; ask for a new review.');
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...pr, per_page: 100 });
+            fs.mkdirSync('pr-data');
+            fs.writeFileSync('pr-data/pr.json', JSON.stringify({ title: data.title, body: data.body }));
+            // Members' discussion only: no outsider may steer a review, and earlier AI reviews are left out.
+            const all = (fn) => github.paginate(fn, { ...pr, issue_number: pr.pull_number, per_page: 100 });
+            const [issue, reviews, inline] = await Promise.all([
+              all(github.rest.issues.listComments), all(github.rest.pulls.listReviews), all(github.rest.pulls.listReviewComments)]);
+            const human = (c) => c.body && !c.body.startsWith('### AI review') &&
+              ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association);
+            const pick = (c) => ({ author: c.user?.login, at: c.created_at ?? c.submitted_at, state: c.state, path: c.path, line: c.line, body: c.body });
+            fs.writeFileSync('pr-data/comments.json', JSON.stringify([...issue, ...reviews, ...inline].filter(human).map(pick)
+              .sort((a, b) => String(a.at).localeCompare(String(b.at)))));
+            fs.writeFileSync('pr-data/diff.patch', files.map((f) =>
+              `diff --git a/${f.previous_filename ?? f.filename} b/${f.filename}\nstatus: ${f.status}\n${f.patch ?? '(no patch: read the file under pr-head/)'}\n`).join(''));
+
+      # Pinned and sha256-checked (release manifest, code.claude.com/docs/en/setup): the binary holds the key.
+      - id: cli
+        run: |
+          set -euo pipefail
+          version=2.1.339
+          sha256=d75a18d2410ad9e4975803acf90135def745fa25a676baf84387265e82254bfe
+          dir=$(mktemp -d "$RUNNER_TEMP/claude.XXXXXX")
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://downloads.claude.ai/claude-code-releases/${version}/linux-x64/claude" --output "$dir/claude"
+          printf '%s  %s\n' "$sha256" "$dir/claude" | sha256sum --check --strict
+          chmod 755 "$dir/claude"
+          echo "path=$dir/claude" >> "$GITHUB_OUTPUT"
+
+      # dontAsk denies reads outside the workspace; the Read denies repeat it and also cover Grep and Glob.
+      - id: claude
+        continue-on-error: true
+        timeout-minutes: ${{ fromJSON(needs.gate.outputs.budget).step }}
+        uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed  # v1
+        env:
+          DISABLE_UPDATES: '1'
+        with:
+          path_to_claude_code_executable: ${{ steps.cli.outputs.path }}
+          anthropic_api_key: ${{ secrets.NEARAI_REVIEW_API_KEY }}
+          github_token: ${{ github.token }}
+          prompt: |
+            Follow .github/pr-review/common.md and .github/pr-review/${{ matrix.reviewer }}.md for PR #${{ needs.gate.outputs.pr }} at head ${{ needs.gate.outputs.head }}.
+          classify_inline_comments: 'false'
+          display_report: 'false'
+          # Model routing lives in settings: the action's own env block shadows job-level env.
+          settings: |
+            {
+              "env": {
+                "ANTHROPIC_BASE_URL": "https://cloud-api.near.ai",
+                "ANTHROPIC_MODEL": "deepseek-ai/deepseek-flash-latest",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-ai/deepseek-flash-latest",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-ai/deepseek-flash-latest",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-ai/deepseek-flash-latest",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"
+              },
+              "permissions": {
+                "deny": ["Bash", "Agent", "Read(**/.git/**)", "Grep(**/.git/**)", "Glob(**/.git/**)",
+                  "Read(//home/runner/.*)", "Read(//home/runner/.*/**)", "Read(//home/runner/work/_*/**)",
+                  "Read(//home/runner/actions-runner/**)", "Read(//home/runner/runners/**)",
+                  "Read(//proc/**)", "Read(//sys/**)", "Read(//etc/**)", "Read(//root/**)", "Read(//run/**)",
+                  "Read(//tmp/**)", "Read(//var/**)", "Read(//opt/**)", "Read(//dev/**)", "Read(//mnt/**)"]
+              }
+            }
+          claude_args: |
+            --tools Read,Grep,Glob
+            --permission-mode dontAsk
+            --setting-sources user
+            --strict-mcp-config
+
+      # Cut off by the time limit: resume the session for one turn without tools so it writes its answer.
+      - id: finish
+        if: ${{ !cancelled() && steps.claude.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.NEARAI_REVIEW_API_KEY }}
+          ANTHROPIC_BASE_URL: https://cloud-api.near.ai
+          ANTHROPIC_MODEL: deepseek-ai/deepseek-flash-latest
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+          DISABLE_UPDATES: '1'
+          CLI: ${{ steps.cli.outputs.path }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          if [ -f "$EXECUTION_FILE" ] && jq -e 'any(.[]; .type == "result" and .subtype == "success")' "$EXECUTION_FILE" > /dev/null; then exit 0; fi
+          "$CLI" --continue --print 'Stop reading. Write your final answer now, in the required format, from what you have already read; list what you did not get to under Not checked.' \
+            --max-turns 1 --tools '' --permission-mode dontAsk --setting-sources user --strict-mcp-config \
+            --output-format json > "$RUNNER_TEMP/finish.json"
+
+      # No answer, or one the secret scan withholds, posts "did not complete". Cancelled runs post nothing.
+      - name: post the review
+        if: ${{ !cancelled() }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
+        env:
+          PR: ${{ needs.gate.outputs.pr }}
+          HEAD: ${{ needs.gate.outputs.head }}
+          REVIEWER: ${{ matrix.reviewer }}
+          KEY_CHECK: ${{ steps.key.outcome }}
+          DATA_CHECK: ${{ steps.data.outcome }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          SECRETS: |
+            ${{ secrets.NEARAI_REVIEW_API_KEY }}
+            ${{ github.token }}
+        with:
+          script: |
+            const fs = require('fs');
+            const env = process.env;
+            let text = '';
+            const answer = (r) => (r && r.subtype === 'success' && !r.is_error ? String(r.result ?? '').trim() : '');
+            try { text = answer(JSON.parse(fs.readFileSync(env.EXECUTION_FILE, 'utf8')).reverse().find((m) => m.type === 'result')); } catch {}
+            if (!/\*\*Verdict/.test(text)) {
+              try { text = answer(JSON.parse(fs.readFileSync(`${env.RUNNER_TEMP}/finish.json`, 'utf8'))); } catch {}
+            }
+            if (!/\*\*Verdict/.test(text)) text = '';
+            const secret = /\bsk-[\w-]{16,}|gh[opsur]_\w{20,}|github_pat_\w{20,}|PRIVATE KEY-----/;
+            // Each secret in plain, base64 and hex form, against the text as written and with non-alphanumerics stripped.
+            const strip = (v) => v.replace(/[^a-z0-9]/gi, '').toLowerCase();
+            const hay = [text.toLowerCase(), strip(text)];
+            const needles = env.SECRETS.split('\n').map((v) => v.trim()).filter((v) => v.length >= 8)
+              .flatMap((v) => [v, Buffer.from(v).toString('base64'), Buffer.from(v).toString('hex')]);
+            const leaked = secret.test(text) || needles.some((n) => hay[0].includes(n.toLowerCase()) || (strip(n).length >= 8 && hay[1].includes(strip(n))));
+            const clean = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/^\s*\[[^\]]+\]:.*$/gm, '[link definition removed]')
+              .replace(/!\[/g, '[').replace(/\]\(/g, '] (').replace(/\b(?:https?|ftp):\/\/\S+|\bwww\.\S+/gi, '[link removed]').replace(/@(?=\w)/g, '@&#8203;').slice(0, 6000);
+            const sha7 = env.HEAD.slice(0, 7);
+            const title = `### AI review (${env.REVIEWER}) of ${sha7}`;
+            const reason = leaked ? 'the result matched the secret scan and was withheld'
+              : env.KEY_CHECK !== 'success' ? 'the NEARAI_REVIEW_API_KEY secret is empty'
+              : env.DATA_CHECK !== 'success' ? 'the PR could not be read, or its head moved; comment `@claude review` to try again'
+              : 'no usable result';
+            const body = text && !leaked ? `${title}\n\n${clean}`
+              : `${title}\n\nAI review did not complete: ${reason}. Not a clean result.`;
+            await github.rest.pulls.createReview({ ...context.repo, pull_number: Number(env.PR), commit_id: env.HEAD, event: 'COMMENT', body });
+            if (!text || leaked) core.setFailed(`No usable review was posted: ${reason}.`);

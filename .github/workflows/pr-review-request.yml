@@ -1,0 +1,17 @@
+name: PR review request
+
+# Starts the PR review workflow, which runs from main. No token, no checkout, no secret.
+# It does not run on a PR with merge conflicts: comment `@claude review` once they are resolved.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "PR review runs from main and comments on the PR." >> "$GITHUB_STEP_SUMMARY"
